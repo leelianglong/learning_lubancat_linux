@@ -375,7 +375,16 @@ misc_register(&my_misc);           /* 卸载用 misc_deregister() */
 | 老式 proc 接口 | `proc_create()` | `/proc/<name>`（新代码不推荐） |
 | 非文件接口 | `ioctl` / `mmap` / `poll` / `fasync` | 走 `/dev/<node>` |
 
-**各子系统惯例**：input → `/sys/class/input/` + `/dev/input/eventX`；IIO → `/sys/bus/iio/devices/iio:deviceX/`；hwmon → `/sys/class/hwmon/hwmonX/`；LED → `/sys/class/leds/<name>/`；RTC → `/sys/class/rtc/rtc0/` + `/dev/rtc0`；PWM → `/sys/class/pwm/pwmchipX/pwmY/`；TTY → `/sys/class/tty/ttyS3/`；GPIO → `/dev/gpiochipX` + `/sys/bus/gpio/`。
+**各子系统惯例**：
+
++ input → `/sys/class/input/` + `/dev/input/eventX`；
++ IIO → `/sys/bus/iio/devices/iio:deviceX/`；
++ hwmon → `/sys/class/hwmon/hwmonX/`；
++ LED → `/sys/class/leds/<name>/`；
++ RTC → `/sys/class/rtc/rtc0/` + `/dev/rtc0`；
++ PWM → `/sys/class/pwm/pwmchipX/pwmY/`；
++ TTY → `/sys/class/tty/ttyS3/`；
++ GPIO → `/dev/gpiochipX` + `/sys/bus/gpio/`。
 
 **设计原则**
 
@@ -579,7 +588,15 @@ clean:
 
 > 文件名 `race_demo.c` → 产物 `race_demo.ko`；`DEV_NAME` 是 `racedev` → 节点 `/dev/racedev`、属性 `/sys/class/racedev/racedev/`。
 >
-> ⚠️ **三个名字别混**：**文件** `race_demo.ko`（`insmod` 用路径）、**模块名** `race_demo`（`rmmod`/`lsmod` 用）、**设备名** `racedev`（`/dev`、`/sys`、`/proc/devices` 用）。一旦改了 `DEV_NAME`，后三者全跟着变；`pr_info` 里不要写死名字（用 `%s", DEV_NAME`），否则日志与实际设备名对不上，排查会被带偏。踩坑经过见纪实文档第十章第 4 节 A 组。
+> ⚠️ **三个名字别混**：
+>
+> **文件** `race_demo.ko`（`insmod` 用路径）、
+>
+> **模块名** `race_demo`（`rmmod`/`lsmod` 用）、
+>
+> **设备名** `racedev`（`/dev`、`/sys`、`/proc/devices` 用）。
+>
+> 一旦改了 `DEV_NAME`，后三者全跟着变；`pr_info` 里不要写死名字（用 `%s", DEV_NAME`），否则日志与实际设备名对不上，排查会被带偏。踩坑经过见纪实文档第十章第 4 节 A 组。
 
 **编译与加载**
 
@@ -600,8 +617,8 @@ cat /sys/class/racedev/racedev/stats             # 四项全 0
 > **源码与脚本同目录**：`my_drivers/02_race/` 下应有四个文件——`race_demo.c`、`Makefile`、`race_test.sh`、`race_loop.sh`（云上路径 `/root/usercode/lubancat-driver/my_drivers/02_race/`）。脚本**不要只放在板子的 `/tmp`**：重启会清空，也没法进 Git 仓库。取到板上：
 >
 > ```bash
-> scp root@<云公网IP>:/root/usercode/lubancat-driver/my_drivers/02_race/race_test.sh /tmp/
-> scp root@<云公网IP>:/root/usercode/lubancat-driver/my_drivers/02_race/race_loop.sh /tmp/
+> scp root@8.148.180.123:/root/usercode/lubancat-driver/my_drivers/02_race/race_test.sh /tmp/
+> scp root@8.148.180.123:/root/usercode/lubancat-driver/my_drivers/02_race/race_loop.sh /tmp/
 > chmod +x /tmp/race_test.sh /tmp/race_loop.sh
 > ```
 >
@@ -641,6 +658,64 @@ echo "--- 期望：四个计数器都应等于 $TOTAL ---"
 echo "耗时 $(( (end - start) / 1000000 )) ms"
 ```
 
+**`race_test.sh` 逐行注解**（改脚本前先对照这张表）
+
+① 头部与三个路径
+
+| 行 | 含义 | 易错点 |
+|---|---|---|
+| `#!/bin/bash` | 执行 `./race_test.sh` 时内核看这两个字节，改用 `/bin/bash` 解释，**而不是**当前 shell | 写成 `sh race_test.sh` 时它被当注释忽略，`/bin/sh` 在 Debian 上是 `dash`，行为可能与预期不同 |
+| `# 用法：...` | 注释，`[进程数]` 的方括号表示可省略 | — |
+| `DEV=/dev/racedev` | 字符设备节点，对应源码 `DEV_NAME` | **`=` 两边不能有空格**，否则 bash 把 `DEV` 当命令执行 → `DEV: command not found` |
+| `STATS=/sys/class/racedev/racedev/stats` | 三段式：`<class>/<device>/<attribute>`。class 名来自 `class_create(THIS_MODULE, DEV_NAME)`，device 名来自 `device_create(..., DEV_NAME)`，属性名来自 `DEVICE_ATTR_RO(stats)` | 两个 `racedev` 是**同一个字符串出现两次**（类名、设备名），不是笔误 |
+| `RESET=/sys/class/racedev/racedev/reset` | 同上是 `DEVICE_ATTR_WO(reset)`，只写不读 | `cat $RESET` 必然失败（`EIO` / `Permission denied`），这是 write-only 属性，不是故障 |
+
+② 参数与总量
+
+| 行 | 含义 | 易错点 |
+|---|---|---|
+| `P=${1:-10}` | 取第 1 个参数；未设置或为空时用 `10` | `:-` 连"传了空串"也替换，`${1-10}` 只在未设置时替换，两者不同 |
+| `N=${2:-100}` | 取第 2 个参数，默认 `100` | 参数是字符串，后面靠算术上下文自动转数字 |
+| `TOTAL=$((P * N))` | 算术展开，算出总写入次数（1000） | `$(( ))` 是算术，`$( )` 是命令替换，别混；`(( ))` 里变量名不加 `$` 也行 |
+
+③ root 自检
+
+| 行 | 含义 | 易错点 |
+|---|---|---|
+| `[ "$(id -u)" -ne 0 ] && { echo ...; exit 1; }` | `id -u` 取 uid（root=0），`-ne` 数值不等比较；非 root 就打印提示并 `exit 1`。`$0` 是脚本路径，`$*` 回显原参数，方便用户直接复制提示里的命令 | ① 引号必须加：`id -u` 万一空输出，`[ -ne 0 ]` 会报 `unary operator expected`；② `{` 后要有空格、`}` 前要有 `;`；③ root 运行时这个 `&&` 整体返回 1，脚本没写 `set -e` 才不受影响 |
+
+④ 清零（起跑前）
+
+| 行 | 含义 | 易错点 |
+|---|---|---|
+| `echo 1 > $RESET` | 往 `reset` 写一个字符，触发 store 回调把四个计数器清 0。写的内容无所谓，`1` 只是习惯 | 必须放在起跑前：计数器是**累计**的，不清零时绝对值没有意义（同 1.4 的 `tick`） |
+| `echo "并发 $P 进程 × $N 次 = $TOTAL 次写入"` | 把本次参数打进日志，便于和 `stats` 对上 | — |
+
+⑤ 计时 + 并发
+
+| 行 | 含义 | 易错点 |
+|---|---|---|
+| `start=$(date +%s%N)` | epoch 纳秒。`%s` 秒 + `%N` 纳秒部分（GNU coreutils 扩展） | busybox 的 `date` 不认 `%N`，会原样输出字母 `N`，后面算术就废了。自检：`date +%s%N` 应输出 19 位数字 |
+| `for i in $(seq $P); do` | `seq 10` 输出 `1..10` 十行，被拆成 10 个词，循环 10 次 | `$(seq ...)` **故意不加引号**：加了会变成单个词 `"1 2 3 …"`，只循环一次。变量 `i` 的值没用到，只当计数器 |
+| `( for j in $(seq $N); do echo x > $DEV; done ) &` | 子 shell + 后台：P 个进程同时存在，各自独立写设备，才可能真正并发（多核同时进内核） | ① 去掉圆括号写成 `for j ...; do echo x > $DEV & done`，`&` 只作用于单条 `echo`，会瞬间 fork 出 P×N 个进程，测到的是进程创建开销而不是驱动窗口；② `echo x > $DEV` 每次是 **open + write + close** 三个动作，`WIN_US=50` 的 `udelay` 就在驱动的 `write()` 里，所以一次迭代 ≈ 一次完整往返；③ 写 `x` 而非空串，`echo` 带换行实际写 2 字节，驱动不关心内容 |
+| `done` ×2 | 结束内层、外层循环 | — |
+| `wait` | 等**所有**后台子进程结束 | 漏掉就会在写还没跑完时读 `stats`，数值必然偏小、计时也不准。`wait $!` 只等最后一个，这里必须是 `wait` |
+
+⑥ 收尾与判读
+
+| 行 | 含义 | 易错点 |
+|---|---|---|
+| `end=$(date +%s%N)` | 同上，取结束时刻 | — |
+| `cat $STATS` | 触发 show 回调，一次输出四个计数器 | 因为前面 `wait` 了，此刻无并发写，读到的是稳定终值 |
+| `echo "--- 期望：四个计数器都应等于 $TOTAL ---"` | 提示判读标准 | 三个有锁的必须**恰好** 1000，`plain` 小于 1000 才说明竞态被复现 |
+| `echo "耗时 $(( (end - start) / 1000000 )) ms"` | 纳秒差 ÷ 10⁶ = 毫秒（整数除法） | 1000 次写入约 100 ms → 单次约 100 µs 量级 |
+
+**三个必须核对的点**（踩过，记录在纪实文档第十章第 4 节）
+
+1. **三个路径必须和 `DEV_NAME` 完全一致**。本大纲的源码用 `racedev`；若板上源码还是早期写的 `race_dev`，要么改源码重编，要么把这三行改成 `race_dev`（`/dev/race_dev`、`/sys/class/race_dev/race_dev/`）。误配的症状是：`echo 1 > $RESET` 报 `No such file or directory`，`echo x > $DEV` 全部失败，**四个计数器都是 0**——这不是"没复现竞态"，是路径错了。
+2. **必须 `sudo`**。`/dev` 节点每次 `insmod` 后重建为 `crw-------`，`/sys` 的 `reset` 也只有 root 可写。不加 sudo 的现象是 1000 次全 `Permission denied`、计数器 0。
+3. **脚本只负责压测，不管装载**。`insmod` / `rmmod` 都手动做，因为每次重载都要重新核对节点名和权限。
+
 **循环脚本** `race_loop.sh`（连跑 5 轮，看方差）
 
 ```bash
@@ -654,6 +729,7 @@ for k in $(seq $ROUNDS); do
 done
 ```
 
+> `race_loop.sh` 三个要点：`ROUNDS=${1:-5}` 同 `P/N` 的默认值写法；`sudo /tmp/race_test.sh 10 100` 里**路径和参数都是写死的**，脚本换了位置要同步改；`grep -E 'plain|atomic|mutex|spin'` 只留四行数据，把标题和耗时行滤掉，方便观察方差（想看耗时就去掉 `| grep`）。
 > 若 `seq` 不存在（极简 busybox），把 `$(seq $ROUNDS)` 换成 `1 2 3 4 5`，或 `for ((k=1;k<=ROUNDS;k++))`。
 > 一行版（不建文件也能跑）：`for k in 1 2 3 4 5; do echo "== 第 $k 轮 =="; sudo /tmp/race_test.sh 10 100 | grep -E 'plain|atomic|mutex|spin'; done`
 
@@ -1028,71 +1104,992 @@ echo "恢复 200ms 后 3 秒 +$((b-a))（应 ≈15）"
 - 属性文件：`DEVICE_ATTR_RW()` / `attribute_group`，`/sys/...` 下读写即调回调
 - 设备号与 `/dev` 的对应关系（`cat /proc/devices`）
 
-#### 步骤 2.2 设备树语法（1 周）
+#### 步骤 2.2 设备树：概念、语法、在本板验证（1 周）
 
-必掌握语法：`/dts-v1/`、`compatible`、`reg`、`status`、`#address-cells/#size-cells`、`&label` 覆盖、`include`、`phandle` 引用。
+##### 2.2.1 先解决"为什么要有它"
 
-本板相关路径：
+- 2011 年之前，ARM 每块板子在内核里都有一份 C 文件（`arch/arm/mach-*/board-*.c`），用代码 `platform_device_register()` 写死"我有哪些外设、寄存器地址是多少、中断号是几"。结果一块板几百行 C，内核里堆了几千个板级文件，改一行就要重编整个 arch。
+- 2011 年 Linus 在 ARM 峰会上公开吐槽这件事，此后 ARM 统一要求：**硬件描述从 C 代码搬出去，变成数据**，由 bootloader 在启动时交给内核。
+- 分工一句话：**代码描述"怎么做"（driver），数据描述"有什么、接在哪"（device tree）**。同一份 `Image` + 不同 `.dtb` = 不同板子。
+- 为什么上一阶段不需要它：`mychar` 是纯软件设备，没有任何硬件参数。一旦驱动要碰 GPIO、寄存器地址、中断号，这些数字**必须**来自设备树，否则驱动就绑死在一块板子上。
+
+##### 2.2.2 四种文件与一条编译链
+
+| 文件 | 是什么 | 谁产生 | 说明 |
+|---|---|---|---|
+| `.dts` | Device Tree Source，板级描述（文本） | 人写 | 一棵完整树的"入口" |
+| `.dtsi` | 被 `#include` 的公共片段（SoC 级、板级共性） | 人写 | 不单独编译，纯文本包含 |
+| `.dtb` | Device Tree Blob，`dtc` 编出的二进制 FDT | 编译器 | 给 bootloader 用，板上就是它 |
+| `.dtbo` | Device Tree Overlay Blob，补丁 | 编译器 | 启动时或运行时叠加到 dtb 上 |
+
+- 正编：`dtc -I dts -O dtb -o x.dtb x.dts`（`make dtbs` 已封装）
+- 反编：`dtc -I dtb -O dts -o x.dts x.dtb`，**板上没有源码也能还原成文本**
+- 关键认知：dtb 里全是二进制（属性名是字符串表、值是原始字节），**用编辑器改不了**，必须改 dts 重编。
+
+本板这条链（文件名已 ls 确认）：
+
+```text
+rk3568.dtsi                        ← SoC 级：所有控制器节点，绝大多数默认 disabled
+   └─ #include → rk3568-lubancat-2n-v2.dts    ← 板级 v2：把用到的控制器改 okay，加板载器件
+        └─ #include → rk3568-lubancat-2n-v3.dts ← V3 只有几十行差异
+             └─ dtc → rk3568-lubancat-2n-v3.dtb → 板上 /boot/dtb/
+```
+
+##### 2.2.3 从 dtb 到 probe：内核里发生的 5 步
+
+1. BootROM → U-Boot/SPL 把 `Image`、`.dtb`、`initrd` 读进内存，跳转时按 arm64 约定 **`x0` = dtb 的物理地址**。
+2. 内核 `setup_arch()` → `unflatten_device_tree()` 把线性 FDT 展开成内存树：每个节点一个 `struct device_node`，每条属性一个 `struct property`。
+3. `of_platform_default_populate()` 遍历根节点下的子节点，凡是有 `compatible` 的，创建 `struct platform_device`（设备名形如 `fe660000.serial`）。
+4. 挂到 platform 总线，与所有 `platform_driver` 的 `of_match_table` 逐条比对 `compatible` 字符串。
+5. 命中 → 调 `probe(struct platform_device *pdev)`，`pdev->dev.of_node` 就是那个节点，后续 `of_*` / `devm_*` 全从它取参数。
+
+两个直接推论（决定了后面所有排错思路）：
+
+- **驱动不"读文件"，它在内存树里查。** dtb 里没有这个节点 → `probe` 根本不调用，而且**不报任何错**，`dmesg` 干干净净。这就是绝大多数"驱动没反应"的真正原因。
+- 节点名 `uart2` 只是给人看的标签，**匹配只认 `compatible`**。
+
+##### 2.2.4 语法骨架（最小可用，带注释）
+
+```dts
+/dts-v1/;                            /* 必须是最前面（注释除外）的声明 */
+/memreserve/ 0x10000000 0x100000;    /* 可选：保留内存，告诉内核别用 */
+
+#include "rk3568.dtsi"               /* C 预处理器的文本包含，不是"继承" */
+#include <dt-bindings/gpio/gpio.h>   /* 只为拿 GPIO_ACTIVE_HIGH 这类宏 */
+
+/ {                                  /* 根节点，整棵树只有一个 */
+	model = "EmbedFire LubanCat-2N-V3";                      /* 人能读的型号 */
+	compatible = "embedfire,lubancat-2n-v3", "rockchip,rk3568"; /* 机器匹配，从具体到通用 */
+	#address-cells = <2>;            /* 子节点 reg 里"地址"占几个 32 位 cell */
+	#size-cells = <2>;               /* 子节点 reg 里"长度"占几个 32 位 cell */
+
+	chosen {                         /* 不是硬件节点，专门用来给内核传参 */
+		bootargs = "console=ttyFIQ0 root=/dev/mmcblk0p6 rw";
+	};
+
+	memory@0 {
+		device_type = "memory";
+		reg = <0x0 0x0 0x0 0xf0000000>;   /* 起始 0x0_00000000，长度 0x0_f0000000 */
+	};
+
+	aliases {                        /* 稳定别名，/dev 编号依赖它 */
+		serial2 = &uart2;
+	};
+
+	uart2: serial@fe660000 {         /* "uart2:" 是 label，供 &uart2 引用 */
+		compatible = "rockchip,rk3568-uart", "snps,dw-apb-uart";
+		reg = <0x0 0xfe660000 0x0 0x100>;
+		interrupts = <GIC_SPI 118 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&cru SCLK_UART2>, <&cru PCLK_UART2>;
+		clock-names = "baudclk", "apb_pclk";
+		status = "okay";
+	};
+};
+```
+
+六种属性值，必须能一眼分清：
+
+| 写法 | 类型 | C 侧读法 | 例子 |
+|---|---|---|---|
+| `prop;` | 空值（bool true） | `of_property_read_bool()` | `gpio-controller;` |
+| `prop = <1 2 3>;` | 32 位 cell 数组 | `of_property_read_u32_array()` | `#gpio-cells = <2>;` |
+| `prop = <0x0 0xfe660000>;` | 64 位值（两 cell 拼成） | `of_property_read_u64()` | `reg` 的地址段 |
+| `prop = "a", "b";` | 字符串 / 字符串列表 | `of_property_read_string()` | `compatible`、`clock-names` |
+| `prop = [00 11 22];` | 字节数组 | `of_property_read_u8_array()` | MAC 地址 |
+| `prop = <&other 1 2>, "x";` | 混合（phandle + 参数 + 字符串） | 分段取 | `gpios`、`dmas` |
+
+##### 2.2.5 六个必须吃透的概念
+
+**(1) `compatible` —— 匹配的唯一钥匙。**
+`"embedfire,lubancat-2n-v3", "rockchip,rk3568"` 从左到右**由具体到通用**。驱动写 `.compatible = "rockchip,rk3568-uart"` 能匹配到 uart2 的第二段。字符串必须**逐字符相同**（大小写、逗号、连字符错一个都不行），写错不报错，只是永远不 probe。
+
+**(2) `reg` + `#address-cells`/`#size-cells` —— 最反直觉的一组。**
+
+**先答"`reg` 是什么"：名字来自 register，指设备在父总线地址空间里占用的一段窗口，每一项是 `(首地址, 长度)`。** 它是驱动拿到物理地址的唯一来源：内核用 `of_address_to_resource()` 把 `reg` 翻译成 `struct resource`，驱动再 `devm_ioremap_resource()` + `readl/writel` 访问。
+
+`reg` 里"地址"的含义**随父总线而变**（最容易被忽略的一点）：
+
+| 父节点 | `reg` 里的"地址"指什么 | 本板例子 |
+|---|---|---|
+| 根 `/`（内存映射总线） | 物理地址 | `uart2`：`<0x0 0xfe660000 0x0 0x100>` |
+| `i2c5` | I2C 从机地址（7 位） | `xl9535@21`：`<0x21>` |
+| `spi*` | 片选号（chip select） | SPI 从设备通常写 `<0>` |
+| `cpus` | MPIDR（CPU 核编号） | `cpu@100`：`<0x0 0x100>` |
+
+所以严格说法是"**我在父总线上的地址**"，不是"物理地址"。
+
+一个设备可以有**多个窗口**，用 `reg-names` 命名（下面两例都是本板 `rk3568.dtsi` 实测）：
+
+```dts
+vop: vop@fe040000 {
+	reg = <0x0 0xfe040000 0x0 0x3000>, <0x0 0xfe044000 0x0 0x1000>;
+	reg-names = "regs", "gamma_lut";
+};
+
+pcie2x1: pcie@fe260000 {
+	reg = <0x3 0xc0000000 0x0 0x400000>,      /* 64 位地址：0x3_00000000 以上 */
+	      <0x0 0xfe260000 0x0 0x10000>;
+	reg-names = "pcie-dbi", "pcie-apb";
+};
+```
+
+驱动侧两种取法：
+
+```c
+res  = platform_get_resource(pdev, IORESOURCE_MEM, 0);                    /* 按序号 */
+base = devm_ioremap_resource(&pdev->dev, res);
+
+res  = platform_get_resource_byname(pdev, IORESOURCE_MEM, "gamma_lut");   /* 按名字 */
+```
+
+**别和 `ranges` 混淆**：`reg` 说"我自己在哪"；`ranges` 是父节点的**地址翻译表**（子总线地址 → 父总线地址），上面 PCIe 节点里那一长串数字就是它。
+
+**再答"怎么切分"：**
+
+- `reg` 怎么切分，由**父节点**的 `#address-cells`（地址占几个 cell）和 `#size-cells`（长度占几个 cell）决定。
+- 本板根节点是 `<2 2>`，所以 `reg = <0x0 0xfe660000 0x0 0x100>` 里的 4 个数按 **2 个地址 cell + 2 个长度 cell** 切：地址 = 前两格拼成 `0x00000000_fe660000`（= `0xfe660000`），长度 = 后两格拼成 `0x100`。
+- 若父节点写成 `<1 1>`，同样 4 个数会被解释成**两个设备**的 reg，地址全错、`ioremap` 到错误区域。
+- 规则：改任何带 `reg` 的节点前，先看它父节点这两个属性。
+
+**`<0x0 0xfe660000 0x0 0x100>` 逐格拆开（回答"哪个才是地址"）**
+
+| 位置 | 值 | 角色 |
+|---|---|---|
+| 第 1 格 | `0x0` | 地址的**高 32 位**（单独拿出来没有意义） |
+| 第 2 格 | `0xfe660000` | 地址的**低 32 位** |
+| 第 3 格 | `0x0` | 长度的**高 32 位** |
+| 第 4 格 | `0x100` | 长度的**低 32 位** |
+
+拼法是**大端拼接**（高位在前）：`地址 = (0x0 << 32) | 0xfe660000 = 0xfe660000`，`长度 = (0x0 << 32) | 0x100 = 0x100`。所以"地址"不是某一个数，而是**前两个 cell 合起来**的值；第一个 `0x0` 既不是地址、也不是长度、更不是编号，只是地址的高半部分。
+
+为什么不能只写一个数：父节点规定地址占 2 格（SoC 用 64 位寻址约定），即使高位全 0 也必须写满，否则后面的长度会错位。
+
+**三步判定"哪个是地址"**：
+
+1. 看父节点 `#address-cells` → 前 N 个 cell 是地址，其余是长度；
+2. 看**节点名**：`serial@fe660000` 的 `@` 后面必须等于地址（低位部分），dtc 会校验（`unit_address_vs_reg` 警告）；
+3. 看板上字节：`hexdump -C /proc/device-tree/serial@fe660000/reg` → `00 00 00 00 | fe 66 00 00 | 00 00 00 00 | 00 00 01 00`，**前 8 字节地址、后 8 字节长度**。
+
+**对照一个高位不为 0 的例子**（本板 `pcie2x1`）：`reg = <0x3 0xc0000000 0x0 0x400000>` → 地址 `0x3_c0000000`（约 15 GB，超过 4 GB，两个 cell 都省不掉），长度 `0x400000`（4 MB）。
+
+驱动里最终看到的是：`res->start == 0xfe660000`、`resource_size(res) == 0x100`。
+
+> 说明：`<2 2>` 是口语，指的是**两个属性**，不是一个节点里的两个值：
+> `#address-cells = <2>;` 和 `#size-cells = <2>;`。属性名带 `#`，在 shell 里要么加引号，要么保证 `#` 不在词首。
+
+**这两个值在哪看（三处，任选其一即可互证）：**
+
+| 位置 | 命令 / 出处 | 期望 |
+|---|---|---|
+| 源码 | `grep -n '#address-cells' kernel/arch/arm64/boot/dts/rockchip/rk3568.dtsi` | **第 22 行** `#address-cells = <2>;`、**第 23 行** `#size-cells = <2>;`（在 `/ {` 根节点里） |
+| 板上（内存树） | `hexdump -C /proc/device-tree/#address-cells` | `00000000  00 00 00 02`（大端 4 字节 = 2） |
+| dtb 文件（不需要板子） | `fdtget rk3568-lubancat-2n-v3.dtb / '#address-cells'` | 打印 `2`（十进制） |
+
+**三条实测反例，能彻底钉住"由父节点决定"这条规则**（都在 `rk3568.dtsi` 里，已核对）：
+
+| 节点 | 它自己的 `#address-cells`/`#size-cells` | 于是它的子节点 `reg` 长这样 |
+|---|---|---|
+| `/`（根，:22） | `<2 2>` | `uart2` 的 `reg = <0x0 0xfe660000 0x0 0x100>`（4 个数 = 2 地址 + 2 长度） |
+| `cpus`（:66） | `<2 0>` | `cpu@0` 的 `reg = <0x0 0x0>`（2 个数，只有地址、没有长度） |
+| `i2c5`（:2970 附近） | `<1 0>` | 挂上去的 I2C 设备 `xl9535@21` 只写 `reg = <0x21>`（地址 1 个 cell，无长度） |
+
+其中 `i2c5` 是最好的例子：**它自己的 `reg` 是 4 个数（被根节点的 `<2 2>` 切开），而它的子节点只写 1 个数（被它自己的 `<1 0>` 切开）**。同一个数字规则，作用对象永远只有"直接子节点"。
+
+字节换算（调试 dtb 时有用）：每个 cell = 4 字节，一条 `reg` 项 = `(#address-cells + #size-cells) × 4` 字节。本板 uart2 就是 `(2+2)×4 = 16` 字节。
+
+**`#size-cells = <0>` 到底是什么意思**
+
+- 字面：子节点 `reg` 里的"长度"字段占 **0 个 cell** —— 即 `reg` 只写地址、不写长度。**不是**"地址从 0 开始"，也**不是**"这个节点没有 reg"。
+- 适用场景：**不是内存窗口的东西**。CPU 核、I2C/SPI 从设备、挂在 I2C 控制器下的传感器——它们只有"编号"，没有"寄存器块大小"。
+- 本板 `cpus`（`rk3568.dtsi` 第 66–67 行）就是 `<2 0>`，于是子节点是"纯地址"：
+
+```dts
+cpus {
+	#address-cells = <2>;
+	#size-cells = <0>;
+
+	cpu0: cpu@0   { reg = <0x0 0x0>;   };   /* 2 个数 = 只有一个地址 */
+	cpu1: cpu@100 { reg = <0x0 0x100>; };
+	cpu2: cpu@200 { reg = <0x0 0x200>; };
+};
+```
+
+这里的"地址"其实是 ARM 的 **MPIDR**（Affinity 值 `0x0/0x100/0x200/0x300`），不是物理地址——CPU 核没有"起始地址 + 长度"这种概念，所以长度字段被定义为 0 格。节点名 `cpu@100` 的单元地址恰好等于 `reg` 的地址部分。
+
+- 对比 `i2c5` 的 `<1 0>`：`xl9535@21 { reg = <0x21>; }`，1 个数 = 7 位 I2C 从机地址，同样没有长度。
+- 合法用法：`#size-cells = <0>` 时可以在一条 `reg` 里连写多个地址，每个占 `#address-cells` 个 cell，例如 `reg = <0x0 0x0 0x0 0x100>` = 两个 CPU。因为长度字段为空，不存在"分不清边界"的问题。
+- 写错会怎样：父节点写 `<0>` 却给了 4 个数 → `dtc` 报 `reg_format` 警告；内核按"2 个数一个设备"解析，多出来的 2 个数会被当成第二个设备的地址。
+- 驱动侧后果（本机内核源码 `drivers/of/address.c`）：`of_address_to_resource()` 里 `r->end = taddr + size - 1;`——`size = 0` 时得到 `end = start - 1`，是一个**零长度资源**。所以对这类节点调 `platform_get_resource()` 拿不到可 `ioremap()` 的窗口；它们本来也不该被 ioremap。
+- 板上自证：
 
 ```bash
-# 板级 dts 与 SoC dtsi（V3 版文件名带 -v3，先 ls 确认）
-ls ~/lubancat-driver/kernel/arch/arm64/boot/dts/rockchip/rk3568-lubancat-2n*
-~/lubancat-driver/kernel/arch/arm64/boot/dts/rockchip/rk3568-lubancat-2n-v3.dts
-~/lubancat-driver/kernel/arch/arm64/boot/dts/rockchip/rk3568.dtsi
-# overlay 目录（40pin 外设几乎全靠它）
-~/lubancat-driver/kernel/arch/arm64/boot/dts/rockchip/overlay/
+hexdump -C /proc/device-tree/cpus/#size-cells      # 00 00 00 00  → 0
+hexdump -C /proc/device-tree/cpus/cpu@100/reg      # 8 字节：00 00 00 00 00 00 01 00 → 0x0 0x100
 ```
+
+**(3) `status` —— 板级差异的总开关。**
+SoC dtsi 里控制器默认 `status = "disabled"`，板级 dts 只把用到的改成 `"okay"`。取值：`"okay"`/`"ok"`（启用）、`"disabled"`（不创建 platform_device）、`"reserved"`（存在但驱动别碰）。
+本板实例：`rk3568-lubancat-2n-v2.dts` 第 944 行 `&i2c5 { status = "okay"; };`；而 `i2c3` 板级没打开，所以要用 40pin 的 I2C3 必须靠 overlay 补 `status`。
+
+**(4) label 与 `&label` —— 打补丁的语法。**
+- `uart2: serial@fe660000 { }` 里 `uart2` 是 label，**编译后消失**，变成一个数字 `phandle`。
+- 板级写 `&uart2 { status = "okay"; };` = "找到那个节点，把这几个属性合并进去"。
+- 和 `#include` 的区别：`#include` 是文本拼接（顺序敏感、可能重复定义），`&label` 是结构化改属性。两者配合使用：`#include` 引骨架，`&label` 做增量。
+
+**顶层出现三种写法，看第一个字符就能分辨：**
+
+| 写法 | 开头是什么 | 含义 |
+|---|---|---|
+| `/ { … };` | `/` = **路径** | 打开**根节点**（路径 `/` 只能是根） |
+| `&uart2 { … };` | `&` = **label 引用** | 打开已被命名的节点 |
+| `my_led { … };` / `my_led@0 { … };` | 裸名字 | 在当前父节点下**新建**（或合并同名子节点） |
+
+**"重开"没有语法标记，它是 dtc 的合并语义**：解析时按**路径**查树，路径已存在就复用（合并），不存在就创建。所以同一个 `/ { }` 写在文件第一行是"创建根"，写在 `#include` 之后就是"重开根"——**语法完全一样，区别只在树里有没有它**。
+
+dtc 合并规则（已在云上用 dtc 1.4.7 实测）：
+
+| 情况 | 结果 |
+|---|---|
+| 同路径节点出现多次 | 合并成**一个**节点 |
+| 同一节点里同名属性 | **后写的覆盖**（不报错） |
+| 出现新名字的子节点 | 追加 |
+| 同名字节点 | 递归合并 |
+
+实测用例与结果：
+
+```dts
+/dts-v1/;
+/ { model = "A"; a = <1>; };
+/ { model = "B"; b = <2>; };
+```
+
+反编译后只有一个根，`model = "B"`、`a`、`b` 都在——**两个 `/ {}` 合并，后写的 model 赢**。同理 `&uart2 { status = "okay"; }` 能覆盖 dtsi 里的 `disabled`，顶层裸名字 `my_led { … }` 会被追加到根下。板级 dts 之所以能"只写差异"，全靠这套覆盖语义。
+
+反过来，**`&label` 写错是硬错误**（不是静默失败）：
+
+```console
+$ dtc -I dts -O dtb -o t.dtb t.dts
+Error: t.dts:2.14-29 Label or path nosuchlabel not found
+FATAL ERROR: Syntax error parsing input tree
+$ echo $?
+1
+```
+
+这条对比很重要：`&label` 打错 → 编译直接失败；`target-path = "/xxx"` 写错 → 编译通过、运行时静默不生效。**能用 `&label` 就别用 `target-path`。**
+
+**(5) phandle —— 编译后只剩数字。**
+`interrupt-parent = <&gic>;` 编成 dtb 后是 `interrupt-parent = <0x01>;`。反编译看到一堆数字是**正常现象**，那是"指向树里另一个节点"的引用编号。dtc 负责分配，overlay 应用时内核靠 `__fixups__` 重定位。
+
+**(6) 节点名 vs label vs 路径 —— 三个不同的东西。**
+
+| 形态 | 例子 | 用在哪 |
+|---|---|---|
+| 节点名（含单元地址） | `serial@fe660000` | `/proc/device-tree/` 下的目录名、`target-path` |
+| label | `uart2` | dts 源码里，`&uart2` |
+| 完整路径 | `/serial@fe660000` | `target-path`、`of_find_node_by_path()` |
+
+⚠️ 本板的控制器**直接挂在根节点下，没有 `soc {}` 包装层**（RK 4.19 的 dtsi 风格），所以路径是 `/serial@fe660000` 而不是 `/soc/serial@fe660000`。抄别的平台例子时这一层最容易多写。
+
+##### 2.2.6 本板相关路径与"只编设备树"
+
+**所有 dts/dtsi/dtbo 都在一个目录里**（内核源码树，实测 143 个 `.dtsi`、146 个 `.dtbo` 的同级）：
+
+```bash
+# 云上（内核源码根为 /root/usercode/lubancat-driver/kernel）
+K=kernel
+cd $K/arch/arm64/boot/dts/rockchip          # ← 设备树的家
+
+# 本板三兄弟：V3 只是 V2 的增量
+ls -1 rk3568-lubancat-2n*                   # .dts 源码 + .dtb 编译产物同目录
+rk3568-lubancat-2n.dts        rk3568-lubancat-2n.dtb
+rk3568-lubancat-2n-v2.dts     rk3568-lubancat-2n-v2.dtb
+rk3568-lubancat-2n-v3.dts     rk3568-lubancat-2n-v3.dtb      ← 本板实际用的
+
+# SoC 骨架与引脚表
+rk3568.dtsi                  # 3625 行，见 2.2.7b
+rk3568-pinctrl.dtsi          # 引脚复用表，被 rk3568.dtsi 最后一行 include
+rk3568-lubancat-dsi.dtsi     # 板级公共片段（被 v2 include）
+rk3568-dram-default-timing.dtsi
+
+# overlay 源文件与产物（40pin 外设几乎全靠它）
+overlay/*.dts   →   overlay/*.dtbo
+```
+
+| 位置 | 放什么 | 谁生成 |
+|---|---|---|
+| `arch/arm64/boot/dts/rockchip/*.dts` | 板级源码 | 人写 |
+| `arch/arm64/boot/dts/rockchip/*.dtsi` | SoC 骨架、引脚表、公共片段 | 人写（Rockchip） |
+| `arch/arm64/boot/dts/rockchip/*.dtb` | 编译产物 | `make dtbs` |
+| `arch/arm64/boot/dts/rockchip/overlay/` | overlay 源码 `.dts` + 产物 `.dtbo` | 人写 + `make dtbs` |
+| `arch/arm64/boot/dts/rockchip/Makefile` | 登记哪些 dtb 要编（`rk3568-lubancat-2n-v3.dtb` 在 153–155 行） | — |
+| `include/dt-bindings/` | `#include <dt-bindings/...>` 引用的**宏头文件**（内核源码根下，不在 dts 目录） | Rockchip/内核 |
+| 板上 `/boot/dtb/` | 实际生效的 `.dtb`（`rk-kernel.dtb` 软链指向其中一个） | 厂商镜像 |
+| 板上 `/boot/dtb/overlay/` | 实际生效的 `.dtbo` | 手动拷贝 |
+| 板上 `/proc/device-tree` | 运行中的树（内存，不是文件） | 内核 |
+
+> 找不到就搜：`find kernel/arch/arm64/boot/dts -name '*lubancat-2n-v3*'`。
+> `#include <dt-bindings/...>` 里的尖括号路径是相对**内核源码根**的 `include/` 目录，不是相对 dts 目录——这也是这些宏文件不在 `dts/` 下的原因。
 
 只编设备树（比编内核快一个数量级）：
 
 ```bash
-cd ~/lubancat-driver/kernel
+cd kernel
 make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- lubancat2_defconfig
 make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j4 dtbs
 ```
 
-**两种生效方式，都要会**：
+**`dtc` 是 host 工具，不是板子上的工具**
 
-1. **换主设备树**：把新 `.dtb` 拷到板上替换 `/boot/dtb/rk3568-lubancat-2n-v3.dtb`（`/boot/rk-kernel.dtb` 软链指向它），重启。切换时用相对路径：`cd /boot && sudo ln -sf dtb/xxx.dtb rk-kernel.dtb`。
-2. **用 overlay 打补丁（推荐）**：编出 `.dtbo` → 拷到 `/boot/dtb/overlay/` → 在 `/boot/uEnv/uEnvLubanCat2N-V3.txt` 增加一行 `dtoverlay=/dtb/overlay/你的.dtbo`（行首不要有 `#`）→ `sudo reboot`。
+| 问题 | 答案 |
+|---|---|
+| 在哪运行 | **编译主机**（x86_64 Linux，本项目的 Docker 容器）。和交叉编译器一样，是"在 PC 上生成给板子用的文件" |
+| 与架构有关吗 | **无关**。dtb 只描述硬件，不含任何 CPU 指令，x86 上编出的 dtb 直接给 aarch64 板子用 |
+| 板子上要它吗 | 只在**反编译看树**时有用（`dtb → dts`）；编 dts 在板上做没意义（没有源码树） |
+| Windows 上 | 没有原生支持，用 WSL 或不装——本项目流程不需要 |
 
-overlay 源文件模板（放在 `overlay/` 下，并在该目录 `Makefile` 的 `dtbo-$(CONFIG_CPU_RK3568)` 里登记）：
+真实项目里**不手敲 dtc**，`make dtbs` 内部是两步（`scripts/Makefile.lib:305`）：
+
+```make
+cmd_dtc = ... $(CPP) $(dtc_cpp_flags) -x assembler-with-cpp -o $(dtc-tmp) $< ; \
+	$(DTC) -O dtb -o $@ -b 0 $(addprefix -i,$(dir $<) $(DTC_INCLUDE)) $(DTC_FLAGS) ...
+```
+
+即：**先 cpp 预处理（展开 `#include`/宏）→ 再用内核自带的 `scripts/dtc/dtc` 编 dtb**。两个实际细节：
+- 内核自带 dtc 版本是 **1.4.6**，系统 apt 装的是 **1.5.0**——两者语法支持略有差异，出问题时可以互换排查；
+- overlay 走的是 `cmd_dtco`，比 dtb 多一个 **`-@`** 参数（生成 `__symbols__`/`__fixups__`）。手敲漏了 `-@`，编出的 dtbo 加载时会失败。
+
+**手敲 `dtc -I dts -O dtb` 为什么编不了真实 dts**
+
+因为 **dtc 自己不做 C 预处理**。`rk3568-lubancat-2n-v3.dts` 第 9 行是 `#include "…v2.dts"`，直接编就报：
+
+```console
+$ dtc -I dts -O dtb -o /tmp/v3.dtb rk3568-lubancat-2n-v3.dts
+Error: rk3568-lubancat-2n-v3.dts:9.1-9 syntax error
+FATAL ERROR: Unable to parse input tree
+```
+
+所以要手编，必须先 cpp 一遍（等价于内核的做法）：
+
+```bash
+cpp -nostdinc -I kernel/scripts/dtc/include-prefixes -undef -D__DTS__ \
+    -x assembler-with-cpp -o /tmp/v3.pre.dts rk3568-lubancat-2n-v3.dts
+dtc -I dts -O dtb -o /tmp/v3.dtb /tmp/v3.pre.dts
+```
+
+`scripts/dtc/include-prefixes/` 就是内核给 cpp 准备的搜索目录（里面是指向 `include/dt-bindings` 等的软链），这也是 `#include <dt-bindings/...>` 能找到的原因。
+
+**`-I`/`-O` 的四种常用组合**
+
+| 组合 | 用途 | 典型场景 |
+|---|---|---|
+| `-I dts -O dtb` | 编译 | `make dtbs`（内部） |
+| `-I dtb -O dts` | **反编译** | 板子上没有源码，把 dtb 还原成文本 |
+| `-I fs -O dts` | 读运行中的树 | `dtc -I fs -O dts /proc/device-tree` |
+| `-I dts -O dts` | 规范化/格式化 | 检查 include 展开后的真实内容 |
+
+> 结论：**改 dts 走 `make dtbs`，看 dtb 用手敲 dtc**。前者负责预处理与 -@，后者只做格式转换。
+
+##### 2.2.7 拿本板三层 dts 走一遍（真实内容）
+
+**V3 板级 dts 全文结构**（`rk3568-lubancat-2n-v3.dts`，只有几十行，其余全靠 include）：
 
 ```dts
 /dts-v1/;
-/plugin/;
+#include "rk3568-lubancat-2n-v2.dts"          /* 把 v2 整棵树搬进来 */
+
+/ {
+	model = "EmbedFire LubanCat-2N-V3";
+	compatible = "embedfire,lubancat-2n-v3", "rockchip,rk3568";
+};
+
+&sata_power {                                  /* 改已有节点：SATA 电源脚 */
+	gpio = <&gpio0 RK_PD3 GPIO_ACTIVE_HIGH>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&sata_pwr_en>;                /* 引用下面新加的 pin 组 */
+};
+
+&pinctrl {                                     /* 往 pinctrl 节点里新增子节点 */
+	sata {
+		sata_pwr_en: sata-pwr-en {
+			rockchip,pins = <0 RK_PD3 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+	};
+};
+```
+
+注意：**`compatible` 是 `embedfire,lubancat-2n-v3`，第二段才是 `rockchip,rk3568`**。驱动若写 `"rockchip,rk3568"` 会匹配第二段（通用），写 `"embedfire,lubancat-2n-v3"` 只匹配这块板（专用）。
+
+**v2 的头部**（`rk3568-lubancat-2n-v2.dts`）：
+
+```dts
+/dts-v1/;
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/pwm/pwm.h>
+#include <dt-bindings/pinctrl/rockchip.h>
+...
+#include "rk3568.dtsi"                          /* SoC 骨架 */
+#include "rk3568-lubancat-dsi.dtsi"             /* 板级公共片段 */
+```
+
+**SoC 骨架**（`rk3568.dtsi` 根节点 + uart2）：
+
+```dts
+/ {
+	compatible = "rockchip,rk3568";
+	interrupt-parent = <&gic>;                  /* 全树默认中断控制器 */
+	#address-cells = <2>;
+	#size-cells = <2>;
+
+	uart2: serial@fe660000 {
+		compatible = "rockchip,rk3568-uart", "snps,dw-apb-uart";
+		reg = <0x0 0xfe660000 0x0 0x100>;
+		interrupts = <GIC_SPI 118 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&cru SCLK_UART2>, <&cru PCLK_UART2>;
+		clock-names = "baudclk", "apb_pclk";
+		reg-shift = <2>;
+		reg-io-width = <4>;
+		dmas = <&dmac0 4>, <&dmac0 5>;
+		pinctrl-names = "default";
+		...
+	};
+};
+```
+
+逐属性解读 uart2（这张表就是"设备树怎么变成驱动参数"的索引）：
+
+| 属性 | 值 | 含义 | 驱动侧 API |
+|---|---|---|---|
+| `compatible` | `rockchip,rk3568-uart` | 匹配 8250 系列驱动 | `of_match_table` |
+| `reg` | `0x0 0xfe660000 0x0 0x100` | 寄存器基址 `0xfe660000`，长 `0x100` | `platform_get_resource()` + `devm_ioremap_resource()` |
+| `interrupts` | `GIC_SPI 118 IRQ_TYPE_LEVEL_HIGH` | GIC 共享外设中断 118，电平高有效 | `platform_get_irq(pdev, 0)` |
+| `clocks` / `clock-names` | 两个时钟句柄 | 波特率时钟 + 总线时钟 | `devm_clk_get(dev, "baudclk")` |
+| `reg-shift` / `reg-io-width` | 2 / 4 | 寄存器步长 4 字节、位宽 32 位 | 8250 驱动内部使用 |
+| `dmas` | `&dmac0 4`、`&dmac0 5` | DMA 通道 4/5 | `dma_request_slave_channel()` |
+
+**为什么 V3 的 dts 只有几十行**：V3 与 V2 硬件差异极小（只改了 SATA 电源脚、型号字符串），差异用 `&label` 增量描述。这正是设备树分层的意义——**改硬件只写差异，不复制整棵树**。
+
+##### 2.2.7a 本板 `rk3568-lubancat-2n-v3.dts` 逐块解读（全文 46 行）
+
+`wc -l` 实测 **46 行**，去头去尾只有 5 个块。这就是一块真实量产板"板级 dts 该有多薄"的范例。
+
+| 块 | 行 | 作用 |
+|---|---|---|
+| 文件头 | 1–9 | 版权 + `/dts-v1/` + `#include` 把 v2 整棵树搬进来 |
+| 根节点 | 11–14 | 只改 `model` 和 `compatible`（板型标识） |
+| `&sata_power` | 16–20 | 把 SATA 电源使能脚从 GPIO0_A6 改到 **GPIO0_D3** |
+| `&i2c0` | 22–32 | 新增外部 RTC 芯片 **HYM8563**（地址 0x51） |
+| `&rk809` | 34–38 | 声明"不用 PMIC 内部的 RTC" |
+| `&pinctrl` | 40–46 | 把 `sata_pwr_en` 引脚组改指 GPIO0_D3 |
+
+**1) `/dts-v1/;` + `#include "…v2.dts"`（7–9 行）**
+
+```dts
+ /dts-v1/;
+#include "rk3568-lubancat-2n-v2.dts"
+```
+
+- `/dts-v1/;` 必须是第一条语句（注释除外），声明 FDT 格式版本。
+- `#include` 是 **C 预处理器的文本包含**：v2 的全文在这里展开，所以 v3 里能直接用 v2 定义过的 label。**包含的是 `.dts`（不是 `.dtsi`）也没问题**，预处理不区分扩展名。
+- 注意第 7 行 ` /dts-v1/;` 前面有个空格（原文件如此），dtc 不介意；但团队规范应该删掉。
+
+**2) 重开根节点 `/ { … };`（11–14 行）**
+
+```dts
+/ {
+	model = "EmbedFire LubanCat-2N-V3";
+	compatible = "embedfire,lubancat-2n-v3", "rockchip,rk3568";
+};
+```
+
+`/` 是**路径**，不是"新根"。dtc 会把它和 include 进来的 `/` 合并：`model`/`compatible` 属性被覆盖，v2 的其余属性和全部子节点保留。这就是"同一路径再打开一次"== 合并。
+
+`compatible` 两个字符串是**覆盖**而不是追加——v2 写的 `"embedfire,lubancat-2n-v2", "rockchip,rk3568"` 被整条替换。所以驱动写 `"embedfire,lubancat-2n-v2"` 在 V3 板上**匹配不上**。
+
+**3) `&sata_power { … }`（16–20 行）—— 覆盖已有属性**
+
+```dts
+&sata_power {
+	gpio = <&gpio0 RK_PD3 GPIO_ACTIVE_HIGH>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&sata_pwr_en>;
+};
+```
+
+`sata_power` 这个 label 定义在 **`rk3568-lubancat-2n-v2.dts:167`**（`regulator-fixed` 节点），v2 里它的 `gpio` 是 `<&gpio0 RK_PA6 …>`。v3 把 `gpio` 覆盖成 `RK_PD3`——**这就是 V3 的硬件改版点**。
+
+配套的引脚组也要改（40–46 行）：
+
+```dts
+&pinctrl {
+	sata {
+		sata_pwr_en: sata-pwr-en {
+			rockchip,pins = <0 RK_PD3 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+	};
+};
+```
+
+v2 同一位置（`v2:1437`）写的是 `<0 RK_PA6 RK_FUNC_GPIO &pcfg_pull_none>`。两处**节点路径完全相同**（`/pinctrl/sata/sata-pwr-en`），属性名也相同（`rockchip,pins`），所以**后者整体覆盖前者**。
+
+⚠️ 这里有个容易误解的点：合并看的是**节点路径**，不是 label。label 只是 v3 又写了一遍（同名），删掉 v3 里的 `sata_pwr_en:` 前缀也一样能覆盖。
+
+**4) `&i2c0 { hym8563: hym8563@51 { … } }`（22–32 行）—— 新增子节点**
+
+```dts
+&i2c0 {
+	hym8563: hym8563@51 {
+		compatible = "haoyu,hym8563";
+		status = "okay";
+		reg = <0x51>;
+		#clock-cells = <0>;
+		clock-frequency = <32768>;
+		clock-output-names = "hym8563";
+		rtc-irq-gpio = <&gpio0 RK_PA6 IRQ_TYPE_EDGE_FALLING>;
+	};
+};
+```
+
+- `i2c0` 在 `rk3568.dtsi:919`，`#address-cells = <1>; #size-cells = <0>` → 子节点 `reg = <0x51>` 就是 1 个 cell 的 I2C 从地址。
+- `status` 在 v2 已是 `okay`（`v2:549`），这里重复写是"就地自洽"，无副作用。
+- `#clock-cells = <0>` + `clock-output-names`：HYM8563 不只是 RTC，它还把 32.768 kHz 时钟输出给 SoC，所以它同时是个**时钟源**，别处可以写 `clocks = <&hym8563>`。
+- `rtc-irq-gpio` 是**厂商自定义属性**（不是标准属性），驱动里用 `of_get_named_gpio(np, "rtc-irq-gpio", 0)` 取。认出"自定义属性"的办法：属性名里的前缀不是标准前缀（标准的有 `gpios`、`interrupts`），且在内核 `Documentation/devicetree/bindings/` 里搜不到。
+
+**5) `&rk809 { rk809_rtc: rtc { status = "disabled"; }; }`（34–38 行）—— 一个"写了但不生效"的例子**
+
+意图很清楚：板上有外部 HYM8563，就别用 PMIC RK809 内部的 RTC，避免两个 `/dev/rtcN` 抢 rtc0。
+
+但按这套 4.19 内核的源码看，**它并不生效**：
+
+- `drivers/mfd/rk808.c:1303` 中 RK809 复用 `rk817s[]` 这套 MFD cell，其中 rtc 那一项是 `{ .name = "rk808-rtc", ... }`，**没有 `.of_compatible`**；
+- `drivers/mfd/mfd-core.c:188` 只有在 `cell->of_compatible` 非空时才会去父节点下找子节点、把 `pdev->dev.of_node` 挂上去 → 这里挂不上，`status` 无人读；
+- `drivers/rtc/rtc-rk808.c:513` 只按 **`.name = "rk808-rtc"`** 匹配 platform 设备，没有 `of_match_table`。
+
+所以这块更像"声明意图"而非"生效开关"。**板上实测验证**：
+
+```bash
+ls -l /dev/rtc*            # 出现两个 rtcN 说明 PMIC RTC 仍被注册
+dmesg | grep -i 'rk808\|hym8563'
+```
+
+这条正好印证一句工程经验：**设备树里写了什么，不等于驱动认什么；最终以驱动源码的匹配/取值逻辑为准。**
+
+##### 2.2.7b `rk3568.dtsi` 结构地图（3625 行怎么读）
+
+**规模（全部实测）**
+
+| 指标 | 数值 | 说明 |
+|---|---|---|
+| 行数 | **3625** | 单文件就是一个 SoC 的完整硬件目录 |
+| 顶层节点 | **215** | `grep -cP '^\t[^\t{}]+\{'` 统计，控制器全部平铺在根下 |
+| `status = "disabled"` | **157** | SoC 骨架的默认态度：先全关，等板级来开 |
+| `status = "okay"` | **3** | 只有 `power-controller`(:1001)、`dmc`(:2353)、`wdt`(:2997)——任何板子都必须有 |
+| `interrupts` | 105 条 | 中断号全部来自 `<dt-bindings/interrupt-controller/arm-gic.h>` 的宏 |
+| `clocks` | 156 条 | 时钟全部是 `<&cru XXX>` 形式的 phandle 引用 |
+| `#*-cells` | 191 个 | `#clock-cells`/`#gpio-cells`/`#phy-cells`/`#io-channel-cells`… |
+| `#include` | 12 个 | 第 6–15 行是 `<dt-bindings/...>`，第 16 行 `"rk3568-dram-default-timing.dtsi"`，第 **3625** 行 `"rk3568-pinctrl.dtsi"` |
+
+> **157 : 3** 这个比例就是"SoC 骨架 + 板级裁剪"最直接的证据：dtsi 说"我能提供 215 个节点"，板级 dts 说"这块板要其中哪几个"。
+
+**结构地图**（按行号分段，方便按需跳读）
+
+| 行段 | 内容 | 代表节点 |
+|---|---|---|
+| 1–24 | 版权 + 12 个 `#include` + 根节点属性 | `compatible = "rockchip,rk3568"`、`interrupt-parent = <&gic>`、`<2 2>` |
+| 25–123 | `aliases`（设备编号别名）、`cpus`（4×A55，`reg` = MPIDR） | `cpus` `<2 0>`、`cpu0: cpu@0` |
+| 124–218 | OPP 表（频率-电压档位 + PVTM 调压参数） | `cpu0_opp_table`、`opp-408000000` |
+| 219–330 | 固件、显示子系统、MPP、`psci` | `firmware`、`psci` |
+| 332–424 | `reserved-memory`（DRM logo 等预留区）、suspend、thermal | `drm-logo@0` |
+| 425–517 | 外部时钟源（gmac clkin、i2s mclkin、mpll、xin24m/xin32k） | `xin24m`、`mpll` |
+| 518–630 | SATA ×3、USB3 OTG/HOST、**GIC 中断控制器** | `gic: interrupt-controller@fd400000` |
+| 630–950 | EHCI/OHCI、一堆 syscon（grf/pmugrf/pipegrf…）、pmucru、**cru** | `grf`、`cru: clock-controller@fdd20000` |
+| 950–1240 | PMU 电源域、pvtm、NPU、GPU（各带 OPP 表） | `power-controller`、`pd_npu@RK3568_PD_NPU` |
+| 1240–1760 | 视频/图像：vdpu、jpeg、vepu、iep、rkvenc、rkvdec、csi/isp/rkcif、gmac | `rkvdec`、`rkisp` |
+| 1760–2140 | 显示（vop/dsi/hdmi/edp）、nocp（总线互联）、qos | `vop: vop@fe040000` |
+| 2140–2280 | 更多 qos、`sdmmc2`、`dmc`（DDR 控制器） | `qos_gpu`、`dmc` |
+| 2280–2680 | PCIe ×3、sdmmc0/1、sfc、sdhci、nandc、crypto、rng、otp | `pcie2x1` |
+| 2680–2850 | 音频：i2s×4、pdm、vad、spdif、audpwm、数字 codec | `i2s0_8ch` |
+| 2846–3200 | dmac、can×3、i2c1–5、rktimer、wdt、spi0–3、uart1–9 | `i2c5`、`uart2` |
+| 3190–3350 | pwm4–15、tsadc、saradc | `pwm8`、`saradc` |
+| 3362–3550 | mailbox、combphy×3、video-phy、csi2-dphy、usb2phy、pcie30phy | `combphy0_us`、`usb2phy0` |
+| 3550–3625 | **`pinctrl` 容器 + gpio0–4**，文件最后一行 include 引脚表 | `pinctrl`、`gpio0..gpio4` |
+
+**这份文件里出现的全部语法构造**
+
+1. **`label: node@unit-addr`**：215 个顶层节点几乎都带 label（`uart2:`），目的是让板级 dts / overlay 用 `&uart2` 定位。
+2. **两种 `#include`**：`<dt-bindings/...>` 只为取宏（`GIC_SPI`、`RK_PA0`、`RK_FUNC_GPIO`、`CLK_*`、`RK3568_PD_*`）；`"xxx.dtsi"` 是真拼树。**pinctrl 的 include 必须放在文件末尾**，因为 `&pinctrl { }` 里要改的 `pinctrl: pinctrl {}` 必须先存在。
+3. **宏作属性值**：`interrupts = <GIC_SPI 118 IRQ_TYPE_LEVEL_HIGH>;` 预处理后是 `<0 118 4>`——所以 dts 里看到的"符号"在 dtb 里全是数字。
+4. **phandle 带参数**：`clocks = <&cru SCLK_UART2>`、`phys = <&combphy2_psq PHY_TYPE_PCIE>`；跟几个参数由被引用节点的 `#clock-cells` / `#phy-cells` 决定。
+5. **`/bits/ 64`**：OPP 里 `opp-hz = /bits/ 64 <408000000>;` 显式声明 64 位，避免"两 cell 还是两值"的歧义。
+6. **一个节点多个窗口**：`gic` 的 `reg` 有 GICD + GICR 两段；`vop` 有 `regs` + `gamma_lut` 两段（配 `reg-names`）。
+7. **`ranges;` 空值**：= 1:1 映射，出现在 `gic`、`pinctrl`、`reserved-memory` 这类自带地址空间的容器上。
+8. **不占地址的虚拟节点**：`csi2_dphy0: csi2-dphy0 {}`、`dmc {}` 没有 `@地址`，只用来被别的节点引用。
+9. **容器节点**：`pmu` 用 `"syscon", "simple-mfd"`，子节点 `power-controller` 才是真正的驱动绑定对象。
+
+**三个必须读懂的节点**
+
+① `gic`（中断控制器）——它定义了"别人怎么写中断"：
+
+```dts
+gic: interrupt-controller@fd400000 {
+	compatible = "arm,gic-v3";
+	#interrupt-cells = <3>;          /* 别处 interrupts 必须写 3 个数 */
+	#address-cells = <2>; #size-cells = <2>;
+	ranges;                          /* 1:1 映射 */
+	interrupt-controller;            /* 空属性 = bool true */
+	reg = <0x0 0xfd400000 0 0x10000>,  /* GICD */
+	      <0x0 0xfd460000 0 0xc0000>;  /* GICR */
+	interrupts = <GIC_PPI 9 IRQ_TYPE_LEVEL_HIGH>;
+};
+```
+
+`interrupts = <GIC_SPI 118 IRQ_TYPE_LEVEL_HIGH>` 里的 3 个数，就是这里的 `#interrupt-cells = <3>` 规定的；`GIC_SPI` 这种宏只是给 0/1 起的名字。
+
+② `cru`（时钟/复位控制器）——全树 156 处 `clocks` 都指到这里：
+
+```dts
+cru: clock-controller@fdd20000 {
+	compatible = "rockchip,rk3568-cru";
+	reg = <0x0 0xfdd20000 0x0 0x1000>;
+	rockchip,grf = <&grf>;
+	#clock-cells = <1>;      /* <&cru CLK_XXX> 要多给 1 个数 */
+	#reset-cells = <1>;
+	assigned-clocks = <&cru PLL_GPLL>, ...;
+	assigned-clock-rates = <1188000000>, ...;   /* 与上一行一一对应 */
+	assigned-clock-parents = <&cru PLL_GPLL>, ...;
+};
+```
+
+`assigned-*` 三个数组**按顺序一一对应**，是"启动时把时钟直接配成这个频率/这个父源"的声明式写法，比代码里 `clk_set_rate()` 干净。
+
+③ `pinctrl`（引脚复用）—— 引脚编号体系的总入口：
+
+```dts
+pinctrl: pinctrl {
+	compatible = "rockchip,rk3568-pinctrl";
+	#address-cells = <2>; #size-cells = <2>;
+	ranges;
+	gpio1: gpio@fe740000 {
+		gpio-controller;
+		#gpio-cells = <2>;             /* <&gpio1 1 FLAG> 要 2 个数 */
+		gpio-ranges = <&pinctrl 0 32 32>;  /* 本 bank 0 号脚 = 全局第 32 号 */
+		interrupt-controller;
+		#interrupt-cells = <2>;        /* GPIO 中断只要 2 个数 */
+	};
+};
+```
+
+具体每个引脚的复用功能在 `rk3568-pinctrl.dtsi` 里：`<bank pin func &pcfg_pull_xxx>`，例如 `<1 RK_PA1 5 &pcfg_pull_none>` = GPIO1_A1 选功能 5、不上下拉。
+
+**读这份文件的标准动作**
+
+1. `grep -nP '^\t[^\t{}]+\{'` 拿到 215 个顶层节点（对照上面的分段表）；
+2. 定位目标外设，抄下它的 `reg` 与 `interrupts`；
+3. 看它 `clocks` 要哪几路——**这些时钟必须由板级 dts 打开**，否则 probe 拿不到会返回 `-EPROBE_DEFER`；
+4. 看 `status`：`disabled` 的才需要 overlay，`okay`/缺省的可直接用。
+
+##### 2.2.8 在板子上"看"设备树（没有源码也能读）
+
+```bash
+# 1. 当前生效的是哪个板
+cat /proc/device-tree/model
+cat /proc/device-tree/compatible | tr '\0' '\n'    # 字符串以 \0 分隔，直接 cat 会粘成一行
+
+# 2. 树的形状：节点=目录，属性=文件
+ls /proc/device-tree | head
+ls /proc/device-tree/serial@fe660000
+cat /proc/device-tree/serial@fe660000/status
+
+# 3. 二进制属性（reg 之类）要看十六进制
+hexdump -C /proc/device-tree/serial@fe660000/reg
+od -An -tx1 /proc/device-tree/serial@fe660000/reg   # hexdump 没装时的替代，od 一定有
+
+# 4. 整棵树反编译成可读文本（dtc / fdtget 都在 device-tree-compiler 包里）
+dtc -I fs -O dts /proc/device-tree > /tmp/live.dts
+dtc -I dtb -O dts /boot/dtb/rk3568-lubancat-2n-v3.dtb > /tmp/from_dtb.dts
+
+# 5. 单条属性取值（按大端自动解码，比 hexdump 省事）
+fdtget -t x /boot/dtb/rk3568-lubancat-2n-v3.dtb /serial@fe660000 reg
+```
+
+> **工具来源与缺失处理**（已实测）：`fdtget` / `dtc` / `fdtdump` 都在 **`device-tree-compiler`** 包里（不是 `u-boot-tools`），板上默认可能没装 → `sudo apt install device-tree-compiler`。`hexdump` 在 **`bsdmainutils`** 包里，精简系统经常没有（本项目的 Ubuntu 20.04 编译容器里就没有），替代：`od -An -tx1`（coreutils 自带、一定有）或 `busybox hexdump -C`。先用 `command -v hexdump fdtget dtc` 自检。
+> `fdtget` 只能读 **dtb 文件**，读不了 `/proc/device-tree`（那是内核导出的目录树，不是 blob）；想看运行中的树，单条属性用 `cat`/`od`，整棵用 `dtc -I fs`。
+
+> `/proc/device-tree` 是 `/sys/firmware/devicetree/base` 的软链，两处是同一棵**内存里的**树（内核启动时从 dtb 展开的那棵），不是文件系统里的 dtb。所以"改 dtb 文件"和"/proc 里看到的"之间隔着一次重启。
+
+**板上装 `device-tree-compiler`（Debian 10 已 EOL，apt 可能已失效）**
+
+板端实测：`hexdump` 有（`bsdmainutils`），`fdtget`/`dtc`/`fdtdump` 没有（都属 `device-tree-compiler`）。四条路线按成本排序：
+
+路线 A —— 先试 apt：
+
+```bash
+sudo apt update
+apt-cache policy device-tree-compiler        # 有候选版本才继续；没有就走 B
+sudo apt install -y device-tree-compiler
+```
+
+路线 B —— apt 报 `404`/`Release file expired` 时最稳：直接下 buster 的 arm64 单包。**它只依赖 `libc6 (>= 2.17)`**（板上 glibc 2.28，满足），不用额外装库：
+
+```bash
+cd /tmp
+wget http://archive.debian.org/debian/pool/main/d/device-tree-compiler/device-tree-compiler_1.4.7-4_arm64.deb
+sudo dpkg -i device-tree-compiler_1.4.7-4_arm64.deb
+command -v dtc fdtget fdtdump                # 三个都应出现
+```
+
+路线 C —— 想让 apt 长期可用，把源换成 Debian 归档站并关掉过期检查（**改源前先备份**）：
+
+```bash
+sudo cp /etc/apt/sources.list /etc/apt/sources.list.bak
+sudo tee /etc/apt/sources.list >/dev/null <<'EOF'
+deb http://archive.debian.org/debian buster main contrib non-free
+deb http://archive.debian.org/debian-security buster/updates main contrib non-free
+EOF
+echo 'Acquire::Check-Valid-Until "false";' | sudo tee /etc/apt/apt.conf.d/99no-check-valid-until
+sudo apt update && sudo apt install -y device-tree-compiler
+```
+
+路线 D —— 完全不装也能完成 2.2 的验收：单条属性用 `cat`（字符串）+ `hexdump -C`（数值）；整树反编译把 **dtb 文件**拉到云上做（云上容器已有 `dtc`，宿主 `/root/usercode` 挂到容器 `/work`）：
+
+```bash
+# 板上（板子主动拉/推，云主机不主动连板）
+scp /boot/dtb/rk3568-lubancat-2n-v3.dtb root@8.148.180.123:/root/usercode/
+# 云上
+docker exec kbuild bash -c "dtc -I dtb -O dts /work/rk3568-lubancat-2n-v3.dtb > /work/live.dts"
+```
+
+> 装好后的验收（一行）：`fdtget -t x /boot/dtb/rk3568-lubancat-2n-v3.dtb / '#address-cells'` → 应输出 `2`。
+> `dpkg -i` 之后如果 `dpkg -l device-tree-compiler` 显示 `ii`，说明装好了；整个包 246 KB，`/boot` 只有 76 MB 剩余也不受影响（装在 `/usr`）。
+
+**一次看清所有总线是开是关（阶段 3 会反复用）**
+
+```bash
+# 1. 先确认节点名：-l 只列"子节点名"，不列属性；本板控制器都平铺在根下
+fdtget -l /boot/rk-kernel.dtb / | grep -E 'i2c@|spi@|serial@'
+
+# 2. 批量看状态（一条命令给出"要不要写 overlay"的判据）
+for n in $(fdtget -l /boot/rk-kernel.dtb / | grep -E 'i2c@|spi@|serial@'); do
+	printf '%-16s %s\n' "$n" "$(fdtget /boot/rk-kernel.dtb /$n status 2>/dev/null || echo none)"
+done
+```
+
+判读规则：
+
+| 输出 | 含义 | 该怎么办 |
+|---|---|---|
+| `okay` | 已启用 | 直接用，`/dev/i2c-N`、`/dev/ttySN` 应已存在 |
+| `disabled` | 被显式关掉（SoC dtsi 的默认值） | 写 overlay 补 `status = "okay"`；I2C3 就属于这种 |
+| `none` | 节点**没写** `status` 属性 | 内核视为**启用**，不要再去补 |
+
+> `status` 缺失 ≠ 关闭。内核里 `__of_device_is_available()`（`drivers/of/base.c:613`）的逻辑是：`status == NULL → return true`；只有显式写了非 `"okay"`/`"ok"` 的值才算关。
+
+**本板预期结果**（已从 dtsi/板级 dts 核对）：`i2c@fe5c0000`（i2c3）→ `disabled`；`i2c@fe5e0000`（i2c5）→ `okay`；`serial@fe660000`（uart2，调试串口）→ `okay`。
+
+##### 2.2.9 overlay：语法、生效、机制
+
+**为什么优先用 overlay**：主 dts 改错可能**不开机**（只能接串口救砖）；overlay 出错最多"没生效"，板子照样起来。所以本书所有实验一律走 overlay。
+
+**最小可用的 overlay 模板**（放 `overlay/` 下，并在该目录 `Makefile` 的 `dtbo-$(CONFIG_CPU_RK3568) += \` 列表里登记文件名，否则 `make dtbs` 不会编它）：
+
+```dts
+/dts-v1/;
+/plugin/;                            /* 声明"这是补丁，不是完整树" */
 
 #include <dt-bindings/gpio/gpio.h>
 
 / {
-    fragment@0 {
-        target-path = "/";
-        __overlay__ {
-            my_led {
-                compatible = "lubancat,my-gpio-led";
-                led-gpios = <&gpio1 1 GPIO_ACTIVE_HIGH>;   /* GPIO1_A1 */
-                status = "okay";
-            };
-        };
-    };
+	fragment@0 {                     /* fragment 只是容器，编号可以随便起 */
+		target-path = "/";           /* 挂到根节点下（新建节点用这个） */
+		__overlay__ {                /* 固定名字，dtc 靠它识别"要合并的内容" */
+			my_led {
+				compatible = "lubancat,my-gpio-led";
+				led-gpios = <&gpio1 1 GPIO_ACTIVE_HIGH>;   /* GPIO1_A1 */
+				status = "okay";
+			};
+		};
+	};
 };
 ```
 
-验证：`cat /proc/device-tree/my_led/compatible`（等价路径 `/sys/firmware/devicetree/base/`）。
+**本板真实 overlay 逐段读**（`overlay/rk3568-lubancat-2n-xl9535-overlay.dts` 节选，一个文件同时演示三种 fragment）：
 
-#### 步骤 2.3 platform 驱动（4 天）
+```dts
+/dts-v1/;
+/plugin/;
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/pinctrl/rockchip.h>
+
+/ {
+	compatible = "rockchip,rk3568";
+
+	fragment@0 {
+		target = <&i2c5>;                  /* ① 改已有节点：用 label 定位 */
+		__overlay__ {
+			status = "okay";
+			#address-cells = <1>;          /* 下面挂 I2C 设备：地址 1 cell、长度 0 cell */
+			#size-cells = <0>;
+			xl9535: xl9535@21 {
+				compatible = "nxp,pca9535";
+				reg = <0x21>;              /* I2C 从机地址 0x21 */
+				gpio-controller;
+				#gpio-cells = <2>;         /* 它当 GPIO 控制器，引用时要 2 个参数 */
+				interrupt-parent = <&gpio3>;
+				interrupts = <RK_PB0 IRQ_TYPE_LEVEL_LOW>;
+				interrupt-controller;
+				#interrupt-cells = <2>;
+			};
+		};
+	};
+
+	fragment@1 {
+		target-path = "/";                 /* ② 新建节点：用绝对路径 */
+		__overlay__ {
+			Keys {
+				compatible = "gpio-keys";
+				Key0 {
+					label = "KEY_0";
+					linux,code = <KEY_0>;
+					gpios = <&xl9535 3 GPIO_ACTIVE_LOW>;   /* 引用 fragment@0 里新建的 label */
+				};
+			};
+		};
+	};
+
+	fragment@3 {
+		target = <&pinctrl>;               /* ③ 往已有容器里加引脚定义 */
+		__overlay__ {
+			xl9535 {
+				pinctrl_xl9535: pinctrl_xl9535 {
+					rockchip,pins = <3 RK_PB0 RK_FUNC_GPIO &pcfg_pull_up>;
+				};
+			};
+		};
+	};
+};
+```
+
+**`target` 与 `target-path` 必须分清**：
+
+| 写法 | 含义 | 用在 |
+|---|---|---|
+| `target = <&label>;` | 引用树里**已存在**的节点 | 改已有节点（最安全，路径写错会编译报错） |
+| `target-path = "/serial@fe660000";` | 用绝对路径定位 | 目标节点没有 label 时 |
+| `target-path = "/";` | 根节点 | **新建**节点 |
+
+⚠️ 本板控制器直接挂在根下，所以是 `/serial@fe660000`，**没有 `/soc/` 这一层**。抄别的平台例子时这一层最容易多写；`target-path` 写错不会报错，只是**静默不生效**。
+
+**跨 fragment 引用**（上面 `gpios = <&xl9535 3 ...>`）：`xl9535` 是 fragment@0 里新建的 label，dtc 会把它记入 `__fixups__`，应用 overlay 时由内核重定位。所以 dtbo 里看到的是数字，正常。
+
+**三种生效方式**：
+
+1. **换主设备树（少用）**：把新 `.dtb` 拷到板上替换 `/boot/dtb/rk3568-lubancat-2n-v3.dtb`（`/boot/rk-kernel.dtb` 软链指向它），重启。切换用相对路径：`cd /boot && sudo ln -sf dtb/xxx.dtb rk-kernel.dtb`。
+2. **U-Boot 启动时叠 overlay（本板默认，推荐）**：编出 `.dtbo` → 拷到 `/boot/dtb/overlay/` → 在 `/boot/uEnv/uEnvLubanCat2N-V3.txt` 加一行 `dtoverlay=/dtb/overlay/你的.dtbo`（**行首不要有 `#`**）→ `sudo reboot`。
+3. **运行时 configfs（不用重启，调试最快）**：
+
+```bash
+ls /sys/kernel/config/device-tree/overlays        # 目录存在才能用（需 CONFIG_OF_OVERLAY + CONFIG_CONFIGFS_FS）
+sudo mkdir /sys/kernel/config/device-tree/overlays/myled
+sudo cat /tmp/my-led.dtbo > /sys/kernel/config/device-tree/overlays/myled/dtbo
+ls /proc/device-tree/my_led                        # 立即出现
+sudo rmdir /sys/kernel/config/device-tree/overlays/myled   # 卸载，节点立即消失
+```
+
+> 三种方式对应三种"验证成本"：configfs 秒级、uEnv 一次重启、换主 dtb 有变砖风险。写 overlay 时先用 configfs 调通语法，定稿后再进 uEnv。
+
+**本板可用的 overlay 清单**（`kernel/arch/arm64/boot/dts/rockchip/overlay/`，注意前缀是 `rk356x-`，官方文档里简写成 `lubancat-*`）：
+
+| 用途 | 文件 |
+|---|---|
+| 40pin I2C3 | `rk356x-lubancat-i2c3-m0-overlay.dtbo`（另有 `-m1`、`-rtc`、`-40pin-test-tca9535` 变体） |
+| 40pin I2C5 | `rk356x-lubancat-i2c5-m0-overlay.dtbo`（主 dts 已 `okay`，一般不用） |
+| 40pin SPI3 | `rk356x-lubancat-spi3-m1-overlay.dtbo`（CS 用 GPIO 时 `-gpio-cs`） |
+| 40pin UART | `rk356x-lubancat-uart3-m0/m1-overlay.dtbo`、`uart4-m1` |
+| 40pin PWM | `rk356x-lubancat-pwm8-m0-overlay.dtbo` 等 14 个（`pwm3-ir`、`pwm7-ir`、`pwm9-m0`、`pwm10~15`） |
+| 2N 专属 | `rk3568-lubancat-2n-csi0-sc530ai`、`-csi1-sc530ai`、`-xl9535` |
+
+**验证**：`cat /proc/device-tree/my_led/compatible`（等价 `/sys/firmware/devicetree/base/my_led/compatible`）。
+
+##### 2.2.10 驱动侧：从节点里取资源（五件套）
 
 ```c
 static const struct of_device_id my_led_of_match[] = {
-    { .compatible = "lubancat,my-gpio-led" },
-    { }
+	{ .compatible = "lubancat,my-gpio-led" },   /* 必须与 dts 逐字符一致 */
+	{ }
 };
 MODULE_DEVICE_TABLE(of, my_led_of_match);
+
+static int my_led_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct gpio_desc *led;
+	u32 period;
+	int irq;
+
+	/* 1. 读自定义属性，按类型各用各的函数 */
+	if (of_property_read_u32(dev->of_node, "period-ms", &period))
+		period = 1000;                        /* 属性缺失时的默认值，别忘 */
+
+	/* 2. 取 GPIO（新 API，标签就是 dts 里 "-gpios" 的前缀） */
+	led = devm_gpiod_get(dev, "led", GPIOD_OUT_LOW);
+
+	/* 3. 取中断号 */
+	irq = platform_get_irq(pdev, 0);
+
+	/* 4. 取寄存器资源 */
+	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	base = devm_ioremap_resource(dev, res);
+	...
+}
 ```
 
-- `probe()/remove()` 的时机与返回值语义；`devm_*` 系列自动释放资源
-- 取资源：`platform_get_resource()`、`platform_get_irq()`、`devm_gpiod_get()`、`devm_clk_get()`
-- 用 `dev_err(dev, ...)` 而不是裸 `pr_err`（日志能定位到设备）
+| API | 取什么 | 失败返回 |
+|---|---|---|
+| `of_property_read_u32(np, "x", &v)` | 单个 32 位属性 | 负数，属性不存在 |
+| `of_property_read_bool(np, "x")` | 布尔属性 | `false` |
+| `of_property_read_string(np, "x", &s)` | 字符串 | 负数 |
+| `devm_gpiod_get(dev, "led", flags)` | `led-gpios` 里的 GPIO | `ERR_PTR()`，用 `IS_ERR()` 判 |
+| `platform_get_irq(pdev, 0)` | `interrupts` 第 0 项 | 负数 |
+| `of_get_child_by_name(np, "x")` | 子节点 | `NULL`，**用完要 `of_node_put()`** |
+
+> `devm_*` 系列会自动释放，`probe` 失败或 `remove` 时不用手写 `free`；但 `of_find_node_by_*` 拿到的节点**不归 devm 管**，必须 `of_node_put()`，否则节点引用计数泄漏。
+
+##### 2.2.11 十二个高频错误（自查表）
+
+| 现象 | 最可能的原因 |
+|---|---|
+| 改了 dts，板上毫无变化 | ① 编的不是板子在用的 dtb（`ls -l /boot/rk-kernel.dtb`）② 只 `make dtbs` 没拷到 `/boot/dtb/` ③ 没重启 |
+| 驱动 `insmod` 成功但 `probe` 不执行 | `compatible` 拼写不一致；或节点 `status = "disabled"`；或根本没创建 platform_device（见下条） |
+| `/sys/bus/platform/devices/` 里没有该设备 | dtb 里节点不存在 / `status` 不是 okay / `compatible` 缺失 |
+| 地址读写全 0 或一读就死机 | `#address-cells`/`#size-cells` 与父节点不一致，`reg` 被切错 |
+| overlay 加了 `dtoverlay=` 仍无效 | 行首有 `#`；路径写成 `/overlay/xxx.dtbo`；`.dtbo` 没在 overlay 的 `Makefile` 里登记，压根没编出来 |
+| configfs 加载报 `Invalid argument` | dtbo 不是 `/plugin/` 编出来的；或 `target` 引用的 label 在当前 dtb 里不存在 |
+| `dtc` 警告 `reg_format` / `unit_address_vs_reg` | 单元地址与 `reg` 首地址不一致；虽然能编过，但说明节点写错了 |
+| 反编译看到 `<0x01>` 一堆数字 | 正常，phandle；不是"树坏了" |
+| 属性名写成 `#address_cells` | dtc 不报错、内核不认，纯下划线属性名几乎都是错的 |
+| 用 `fdtput` 直接改板上 dtb | 破坏 FDT 校验/结构，可能不开机；改 dtb 必须"改 dts 重编" |
+| `/proc/device-tree` 里目录名 `soc` 找不到 | 本板没有 soc 包装层，控制器直接挂根下 |
+| 改完 `/boot` 没备份 | `/boot` 只有 124M，坏了没处回滚。动手前 `sudo cp /boot/rk-kernel.dtb{,.bak}`、`sudo cp /boot/uEnv/uEnvLubanCat2N-V3.txt{,.bak}` |
+
+##### 2.2.12 本步骤验收（全过才进 2.3）
+
+- [ ] 能说出 `reg = <0x0 0xfe660000 0x0 0x100>` 四个数各是什么，依据是哪个属性
+- [ ] 能解释 V3 的 dts 为什么只有几十行
+- [ ] 能从 `/proc/device-tree` 找到 uart2 的 `reg` 与 `interrupts`，并 `hexdump` 出来
+- [ ] 能反编译板上的 dtb 并确认 40pin I2C3 当前 `status`：`fdtget /boot/rk-kernel.dtb /i2c@fe5c0000 status` → 预期 `disabled`；对照 `fdtget /boot/rk-kernel.dtb /i2c@fe5e0000 status` → 预期 `okay`（i2c3 节点在 `rk3568.dtsi:2944`，默认 disabled；i2c5 被 v2 板级 dts 打开了）
+- [ ] 手写一个 overlay（**新建**一个节点 + 把某个 `disabled` 控制器改 `okay`），编出 dtbo
+- [ ] 用 configfs 加载/卸载该 dtbo，`/proc/device-tree/` 里看得到、删得掉
+- [ ] 定稿后写进 `uEnvLubanCat2N-V3.txt`，重启后仍生效
+- [ ] 能列出 overlay 出错时的三种"静默失败"（label 不存在、`status` 没写、`Makefile` 没登记）
+
+#### 步骤 2.3 platform 驱动（4 天）
+
+匹配表与取资源的完整写法见 **2.2.10**（`of_match_table` + `MODULE_DEVICE_TABLE` 已给出），本节只补时序与语义：
+
+- `probe()` 什么时候被调：驱动已注册 + dtb 里有匹配节点 + `status = "okay"` 三者同时成立
+- 返回 `-EPROBE_DEFER` 表示"依赖的资源还没就绪，稍后重试"——时钟、GPIO、regulator 还没注册时最常用，比 `-ENODEV` 正确
+- `devm_*` 资源在 `remove()` 返回后自动释放：**不要**在 `remove()` 里手动 free devm 申请的东西
+- 同一驱动被多个节点匹配时，每个节点一个 `platform_device`、各调一次 `probe`；私有数据用 `platform_set_drvdata()`
+- 用 `dev_err(dev, ...)` 而不是裸 `pr_err`（日志带设备名，`dmesg` 能定位是哪一次 probe 失败）
 
 #### 步骤 2.4 pinctrl 与 GPIO（3 天）
 
@@ -1140,12 +2137,12 @@ MODULE_DEVICE_TABLE(of, my_led_of_match);
 - 协议层：`i2c_driver` + `id_table`（或 `of_match_table`）、`probe` 里拿到 `i2c_client`
 - 传输 API：`i2c_transfer()`（组合消息）、`i2c_smbus_read_byte_data()`（简单寄存器）
 - `regmap`：把"寄存器读写"抽象掉，`devm_regmap_init_i2c()`，后续 SPI 设备可复用同一份逻辑
-- 40pin 使能：在 `/boot/uEnv/uEnvLubanCat2N-V3.txt` 打开 `dtoverlay=/dtb/overlay/lubancat-i2c3-m0-overlay.dtbo`（或 i2c5），重启后 `ls /dev/i2c-*`
+- 40pin 使能：在 `/boot/uEnv/uEnvLubanCat2N-V3.txt` 打开 `dtoverlay=/dtb/overlay/rk356x-lubancat-i2c3-m0-overlay.dtbo`（或 i2c5），重启后 `ls /dev/i2c-*`
 - 电源域、上拉电阻、`i2c_get_clientdata()`
 
 **实验对象：你手上的 SSD1306 OLED**（I2C 版 4 根线，VCC/GND 接 3.3V 与 GND，SCL/SDA 接 40pin 的 I2C）
 
-1. 先确认总线是否已开：`ls /dev/i2c-*`；没有就开 overlay（`lubancat-i2c3-m0` 或 `lubancat-i2c5-m0`），或确认主 dts 里该总线 `status = "okay"`。
+1. 先确认总线是否已开：`ls /dev/i2c-*`；没有就开 overlay（`rk356x-lubancat-i2c3-m0` 或 `rk356x-lubancat-i2c5-m0`），或确认主 dts 里该总线 `status = "okay"`。
 2. `i2cdetect -y 3` 扫到 `3c`（或 `3d`）说明接线与供电正确。
 3. 先跑内核现成驱动（`CONFIG_AUXDISPLAY` + `CONFIG_SSD1306`）：加载后出现 `/dev/ssd1306-0`，`echo` 字符即可看到屏幕变化 —— 这是"站在子系统肩膀上"的体验。
 4. 再自己写：字符设备 + `i2c_transfer()`，发初始化序列 + 按页写 GDDRAM，实现"写满一屏"。
@@ -1155,13 +2152,13 @@ MODULE_DEVICE_TABLE(of, my_led_of_match);
 #### 3.3 SPI 子系统（1 周）
 
 `spi_driver` + `spi_device`、`spi_setup()`（模式 0–3、bits_per_word、max_speed_hz）、`spi_sync/spi_async`。
-40pin 用 `lubancat-spi3-m1-overlay.dtbo`。设备端 `compatible` 写进 overlay 的子节点。
+40pin 用 `rk356x-lubancat-spi3-m1-overlay.dtbo`。设备端 `compatible` 写进 overlay 的子节点。
 验收：SPI Flash 读 JEDEC ID（`0x9F`）或 SPI OLED 点亮。
 
 #### 3.4 PWM 子系统（3 天）
 
 `devm_pwm_get()` → `pwm_apply_state()`（period/duty/极性）。
-40pin 用 `lubancat-pwm8-m0-overlay.dtbo` 等；背光调光最直观。
+40pin 用 `rk356x-lubancat-pwm8-m0-overlay.dtbo` 等；背光调光最直观。
 验收：`/sys/class/pwm/pwmchipX/` 能看到通道，用户态可调占空比。
 
 #### 3.5 IIO 与 ADC（1 周）
@@ -1192,7 +2189,7 @@ RK3568 片上 SARADC；`iio_dev` + `iio_chan_spec` + `iio_info`，数据经 `/sy
 
 分两段：先用户态打通，再进内核。
 
-- 用户态打通：开 40pin UART overlay（`lubancat-uart3-m0` 之类）→ 得到 `/dev/ttyS3`
+- 用户态打通：开 40pin UART overlay（`rk356x-lubancat-uart3-m0` 之类）→ 得到 `/dev/ttyS3`
   ```bash
   sudo stty -F /dev/ttyS3 115200 raw -echo
   printf 'AT\r\n' | sudo tee /dev/ttyS3 &
@@ -1538,6 +2535,8 @@ $ sudo rmmod mychar
 | 8 | 内核编译放进 **Docker `ubuntu:20.04`**（gcc 9.4），不在宿主机直接编 | 宿主机交叉 gcc ≥12 会把 4.19 的合法链表写法报 `-Wdangling-pointer`，且内核"警告即错误"；gcc 9 无此分析，环境也可复现 |
 | 9 | 容器用 **`-dit` 常驻 + `docker exec`**，不用 `-it --rm` | `-it` 一断线容器就退，`--rm` 还会连编译产物一起删 |
 | 10 | 内核只编一次，日常只 `make`（模块）和 `make dtbs` | 外部模块 `obj-m` 不触发内核重编，改 dts 只需编 dtb |
+| 11 | overlay 调语法一律先用 **configfs** 加载，定稿后才写进 `uEnv.txt` | configfs 秒级生效、秒级卸载、不用重启；写 uEnv 要重启，且改错可能影响启动 |
+| 12 | 文档与命令里的 overlay/dtb 一律写**全前缀**（`rk356x-lubancat-*`、`rk3568-lubancat-2n-*`） | 官方文档简写成 `lubancat-i2c3-m0-overlay`，`ls overlay/` 里根本找不到；已按仓库真实文件名核对过 |
 
 ### 11.3 待办清单（按优先级，未完成）
 
@@ -1551,6 +2550,8 @@ $ sudo rmmod mychar
 - [x] **`hello.ko` 在板上 `insmod` 成功**（2026-11-15，`dmesg` 输出 `Hello World Module Init`；阶段 0 毕业）
 - [x] **字符设备 `/dev/mychar` 跑通**（2026-11-15）：`major=236`，udev 自动建节点，写 15 字节读出一致，`rmmod` 干净退出
 - [x] **阶段 1.3 并发实验完成**（2026-11-22）：`race_demo` 四计数器对比，plain 712–778 波动、atomic/mutex/spin 恒 1000；去锁后 mutex 690–732，恢复后回 1000（三段闭环）
+- [ ] **手写第一个 overlay 并加载**（阶段 2.2.12 验收）：改 `status` + 新建节点 → configfs 加载 → `/proc/device-tree/` 可见 → 再写进 uEnv
+- [ ] 板端 `dtc -I dtb -O dts /boot/dtb/rk3568-lubancat-2n-v3.dtb` 反编译一次，确认 40pin I2C3 的 `status`
 - [ ] SSD1306 接线 + `i2cdetect -y 3` 扫到 `3c`
 
 ### 11.4 进展日志
@@ -1563,17 +2564,18 @@ $ sudo rmmod mychar
 | 2026-11-15 深夜 | **阶段 0 毕业**：云上编出 `helloworld.ko`，板端 `sudo insmod` 打印 `Hello World Module Init`，`taints kernel` 属预期 |
 | 2026-11-15 夜 | **阶段 1.2 完成**：`/dev/mychar` 字符设备跑通（`major=236`、udev 自动建节点、写读一致、`rmmod` 无 oops）；踩坑：源码未保存导致 `.ko` 缺 `MODULE_LICENSE` |
 | 2026-11-22 下午 | **阶段 1.3 完成**：`02_race` 四计数器实验。有锁时 atomic/mutex/spin 恒 1000、plain 712–778；注释 mutex 后其掉到 690–732（与 plain 同分布）；恢复后回到 1000。踩坑：设备名 `race_dev` 与模块名 `race_demo` 混淆、`pr_info` 写死名字、重编后 `/dev` 节点权限重置需 sudo、忘加 sudo 导致 EACCES |
+| 2026-11-26 | **阶段 1.4 完成**：`sys_led` 定时器驱动（`tick`/`period` 两个回读属性 + ioctl 设周期 + `ledctl` 用户态）。200 ms 三秒 **+15 精确**、1000 ms 十秒 +10；漏 `del_timer_sync` 的实验导致 **panic**（SSH 断、只能断电），确认崩溃类实验必须接串口。踩坑：局部变量遮蔽全局、`ioctl` 只读未写 `period_ms`、旧 `.ko` 复跑（靠 `ready v2` 标记证伪）。同时**补写阶段 2.2 设备树全章**、`race_test.sh` 逐行注解，并核实 overlay 真实文件名为 `rk356x-` 前缀 |
 
 ### 11.5 下次继续的三个入口
 
-1. 贴回 11.3 前四条的输出 → 我把"事实对齐表"定版；
-2. 进入阶段 0：`hello.ko` 编译与加载；
-3. 云上工程骨架（`hello.c`、`Makefile`、`deploy.sh`、`.gitattributes`、`.gitignore`）落地。
+1. **阶段 2.2 动手**：`dtc -I dtb -O dts` 反编译板上的 dtb，确认 40pin I2C3 的 `status`（步骤 2.2.8）；
+2. **写第一个 overlay**：改一个 `status` + 新建一个节点，用 configfs 加载、卸载（2.2.9 / 2.2.12）；
+3. **进 2.3**：把同一个节点写成 platform 驱动，`compatible` 对上后在 `probe` 里 `dev_info` 打印出来。
 
 ### 11.6 尚缺的信息
 
-- 云主机：已确认 2 vCPU / 1.6 GiB / 40G 系统盘（剩 16G）/ root 登录；仍未知 Ubuntu 版本与公网 IP 是否固定；
-- 40pin 实际接线（哪根脚接 USB 不关键，但 SDA/SCL 与 UART 的引脚号需要按 V3 对照图确认）；
+- 云主机：Ubuntu **24.04.4 LTS**、2 vCPU / 1.6 GiB / 40G 系统盘、root 登录，公网 IP `8.148.180.123`（板子主动来拉产物）；
+- 40pin 接线：总线侧已定（I2C5 主 dts 已 `okay`、I2C3 需 overlay、SPI3 走 `-m1`），但具体排针编号要按 V3 丝印图核一遍；
 - TF 卡上 `/mnt/tfcard` 与 `/media/usb0` 是否为同一挂载点。
 
 ---
