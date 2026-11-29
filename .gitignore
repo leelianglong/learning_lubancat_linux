@@ -24,6 +24,9 @@ Thumbs.db
 # dsh 文件夹
 .dsh-profile-backup
 
+# obsidian文件夹
+.obsidian
+
 # ── 内核 / 驱动构建产物 ──────────────────────
 *.ko
 *.o
