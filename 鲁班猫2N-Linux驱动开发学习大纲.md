@@ -2024,6 +2024,26 @@ mkdir: cannot create directory '/sys/kernel/config/device-tree': Operation not p
 
 > 代价要说清楚：**每改一次 overlay 都要重启一次**（约 30 秒）。所以流程是"云上/WSL 编 → scp 到 `/boot/dtb/overlay/` → 改 uEnv 一行 → reboot → 验证"。改坏了就删掉那一行再重启，不要动主 dtb。
 
+**为什么 dts 要重启、而 `.c` 不用（这条边界必须分清）**
+
+| 改什么 | 要重启吗 | 为什么 |
+|---|---|---|
+| `.c`（`probe` 逻辑、sysfs 属性、错误路径） | ❌ **不用** | `rmmod` 再 `insmod` 就会重新走一遍"匹配 → probe"，秒级 |
+| 加/改/删 dts 节点，或改 `status` | ✅ **要** | 见下面三条原因 |
+
+三条原因，缺一不可：
+
+1. **4.19 里 overlay 只有两个应用点**：U-Boot 启动时的 `fdt apply`（uEnv 的 `dtoverlay=`），或内核代码主动调 `of_overlay_fdt_apply()`。**没有用户态入口**——configfs 那套是 v4.20 才加的（本板 `mkdir` 报 EPERM 就是这个）。
+2. **`platform_device` 是开机时一次性创建的**：`of_platform_default_populate()` 遍历设备树，把带 `compatible` 的节点变成 device（2.2.3 第 3 步）。节点晚出现，没有第二次机会补建 device。
+3. 所以"重启"的本质是**把整条启动链重跑一遍**：展开树 → 建 device → 匹配 `compatible` → `probe`。
+
+两个直接推论：
+
+- **dts 一次写全，调试全都放 C 里**。实验 6 就是范本：两个节点一次写进 `lab_dev.dts`，一次重启拿到 `lab-dev0`/`lab-dev1`，之后无论怎么改驱动都不再重启。
+- **重启会清 `/tmp`（tmpfs）**，所以顺序必须是"重启验证节点 → 再 `scp` `.ko` → `insmod`"。先把 `.ko` 推过去再重启，等于白推。
+
+> 想省这次重启的"邪路"：写个内核模块在内存里构造 overlay FDT 再调 `of_overlay_fdt_apply()`，模拟 configfs。两个问题——4.19 里这个符号是否 `EXPORT_SYMBOL` 得先查（没导出外部模块就调不到）；第 2 条原因仍然绕不过去。**投入产出比极低，不建议；每轮 30 秒重启反而最省事。**
+
 **U-Boot 侧到底发生了什么（解析 `dtoverlay=` 这行）**
 
 真正把 overlay 叠上去的不是内核，是 **U-Boot**：
