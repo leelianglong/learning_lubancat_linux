@@ -1,0 +1,9 @@
+/dts-v1/;
+/ {
+#address-cells = <2>;
+#size-cells = <2>;
+model = "A";
+uart2: serial@fe660000 { status = "disabled"; reg = <0x0 0xfe660000 0x0 0x100>; };
+};
+&uart2 { status = "okay"; };
+/ { my_led { compatible = "lubancat,my-gpio-led"; }; };

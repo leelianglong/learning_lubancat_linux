@@ -1,0 +1,2 @@
+/dts-v1/;
+&nosuchlabel { foo = <1>; };

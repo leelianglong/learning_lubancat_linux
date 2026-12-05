@@ -39,6 +39,8 @@ Thumbs.db
 Module.symvers
 modules.order
 *.tgz
+*.dtb
+*.bak
 
 # ── 内核源码树（体积大，绝不入库）────────────
 kernel/
