@@ -2581,13 +2581,301 @@ df -h /boot                                       # 空间仍应宽松（单个 
 
 #### 步骤 2.3 platform 驱动（4 天）
 
-匹配表与取资源的完整写法见 **2.2.10**（`of_match_table` + `MODULE_DEVICE_TABLE` 已给出），本节只补时序与语义：
+**目标**：实验 5 的 `labdrv` 只是"打印完就结束"，本节把它变成**真能用的驱动**——`probe` 里注册 `/dev` 节点、暴露 sysfs 属性、用 `devm_*` 管资源、支持同一 `compatible` 的多个节点。
 
-- `probe()` 什么时候被调：驱动已注册 + dtb 里有匹配节点 + `status = "okay"` 三者同时成立
-- 返回 `-EPROBE_DEFER` 表示"依赖的资源还没就绪，稍后重试"——时钟、GPIO、regulator 还没注册时最常用，比 `-ENODEV` 正确
-- `devm_*` 资源在 `remove()` 返回后自动释放：**不要**在 `remove()` 里手动 free devm 申请的东西
-- 同一驱动被多个节点匹配时，每个节点一个 `platform_device`、各调一次 `probe`；私有数据用 `platform_set_drvdata()`
-- 用 `dev_err(dev, ...)` 而不是裸 `pr_err`（日志带设备名，`dmesg` 能定位是哪一次 probe 失败）
+**与 2.2 的分工**：2.2 解决"节点 → `platform_device` → `probe` 这条链通不通"；2.3 解决"`probe` 里怎么写才不出错、出错后怎么定位、多实例怎么互不干扰"。匹配表与取资源的五件套见 **2.2.10**，本节不重复。
+
+##### 2.3.1 本节交付物
+
+| # | 产物 | 判据 |
+|---|---|---|
+| 1 | `labdev.ko` | `/dev/labdev0` 可读，内容来自 dts 的 `greeting`/`magic-number` |
+| 2 | 两个 sysfs 属性 | `/sys/devices/platform/lab-dev0/greeting`、`.../magic` |
+| 3 | 一份双节点 overlay | 同一 `compatible` 两个节点 → `/dev/labdev0` 与 `/dev/labdev1` 并存 |
+| 4 | 三条负向实验记录 | `-EPROBE_DEFER`、probe 中途失败、misc 名字冲突（2.3.7） |
+
+##### 2.3.2 probe 到底什么时候被调用
+
+复习 2.2.3 的链，这里只强调**三个必须同时成立的条件**，缺一个就安静地不 probe：
+
+1. 驱动已注册（`insmod` 成功，`lsmod` 能看到）
+2. 设备节点存在且 `status` 不是 `disabled`（`/sys/bus/platform/devices/lab-dev0` 能看到）
+3. `compatible` 与 `of_match_table` **逐字节**相等
+
+第 2 条最容易被忽略：节点在 `/proc/device-tree/` 里存在 ≠ 内核建了 `platform_device`。`status = "disabled"` 的节点被 `of_platform_default_populate()` 直接跳过，`/sys/bus/platform/devices/` 下不会有条目。
+
+**`-EPROBE_DEFER` 的语义**：`probe` 返回它，不代表失败，而是"我的依赖还没就绪，请稍后再试"。典型场景是驱动 A 要用驱动 B 注册的时钟/GPIO/regulator，而 B 还没 `probe`。内核会把设备挂到 deferred 链表，等其它设备 `probe` 完再重试（最多若干轮）。
+
+```bash
+# 看有哪些设备在等依赖（CONFIG_DEBUG_FS 打开时）
+sudo cat /sys/kernel/debug/devices_deferred
+```
+
+> **别拿 `-ENODEV` 当 defer 用**：`-ENODEV` 是"这台机器上就没有这个设备"，内核不会再试，你的驱动永远不 probe。判断标准很简单——换个启动顺序可能就好了 → 用 `-EPROBE_DEFER`；确实不该匹配 → 用 `-ENODEV`。
+
+##### 2.3.3 完整代码：`labdev.c`
+
+```c
+// SPDX-License-Identifier: GPL-2.0
+#include <linux/module.h>
+#include <linux/platform_device.h>
+#include <linux/of.h>
+#include <linux/miscdevice.h>
+#include <linux/fs.h>
+#include <linux/slab.h>
+#include <linux/idr.h>
+#include <linux/uaccess.h>
+
+#define LABDEV_NAME_LEN 16
+
+struct labdev {
+	struct miscdevice mdev;
+	char name[LABDEV_NAME_LEN];
+	const char *greeting;
+	u32 magic;
+	int id;
+};
+
+static DEFINE_IDA(labdev_ida);
+
+static ssize_t labdev_read(struct file *fp, char __user *buf,
+			   size_t len, loff_t *off)
+{
+	struct labdev *lab = container_of(fp->private_data, struct labdev, mdev);
+	char kbuf[128];
+	int n;
+
+	n = scnprintf(kbuf, sizeof(kbuf), "greeting=%s magic=0x%x\n",
+		      lab->greeting, lab->magic);
+	return simple_read_from_buffer(buf, len, off, kbuf, n);
+}
+
+static const struct file_operations labdev_fops = {
+	.owner  = THIS_MODULE,
+	.read   = labdev_read,
+	.llseek = no_llseek,
+};
+
+static ssize_t greeting_show(struct device *dev,
+			     struct device_attribute *attr, char *buf)
+{
+	struct labdev *lab = dev_get_drvdata(dev);
+
+	return scnprintf(buf, PAGE_SIZE, "%s\n", lab->greeting);
+}
+static DEVICE_ATTR_RO(greeting);
+
+static ssize_t magic_show(struct device *dev,
+			  struct device_attribute *attr, char *buf)
+{
+	struct labdev *lab = dev_get_drvdata(dev);
+
+	return scnprintf(buf, PAGE_SIZE, "0x%x\n", lab->magic);
+}
+static DEVICE_ATTR_RO(magic);
+
+static struct attribute *labdev_attrs[] = {
+	&dev_attr_greeting.attr,
+	&dev_attr_magic.attr,
+	NULL,
+};
+static const struct attribute_group labdev_group = {
+	.attrs = labdev_attrs,
+};
+
+static int labdev_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct labdev *lab;
+	int ret;
+
+	lab = devm_kzalloc(dev, sizeof(*lab), GFP_KERNEL);
+	if (!lab)
+		return -ENOMEM;
+
+	/* 属性缺失时给默认值，不要直接 return —— 一份 dts 少写一行就整机不 probe 是很难查的故障 */
+	if (of_property_read_string(dev->of_node, "greeting", &lab->greeting))
+		lab->greeting = "default-greeting";
+	if (of_property_read_u32(dev->of_node, "magic-number", &lab->magic))
+		lab->magic = 0;
+
+	lab->id = ida_simple_get(&labdev_ida, 0, 0, GFP_KERNEL);
+	if (lab->id < 0)
+		return lab->id;
+
+	snprintf(lab->name, sizeof(lab->name), "labdev%d", lab->id);
+
+	lab->mdev.minor = MISC_DYNAMIC_MINOR;
+	lab->mdev.name  = lab->name;
+	lab->mdev.fops  = &labdev_fops;
+	lab->mdev.mode  = 0666;          /* 省掉每次 insmod 后 chmod 的麻烦 */
+
+	platform_set_drvdata(pdev, lab);  /* 必须在建 sysfs 属性之前 */
+
+	ret = misc_register(&lab->mdev);
+	if (ret) {
+		dev_err(dev, "misc_register failed: %d\n", ret);
+		goto err_ida;
+	}
+
+	ret = devm_device_add_group(dev, &labdev_group);
+	if (ret) {
+		dev_err(dev, "add sysfs group failed: %d\n", ret);
+		goto err_misc;
+	}
+
+	dev_info(dev, "probe ok: node=%pOF id=%d dev=/dev/%s\n",
+		 dev->of_node, lab->id, lab->name);
+	return 0;
+
+err_misc:
+	misc_deregister(&lab->mdev);
+err_ida:
+	ida_simple_remove(&labdev_ida, lab->id);
+	return ret;
+}
+
+static int labdev_remove(struct platform_device *pdev)
+{
+	struct labdev *lab = platform_get_drvdata(pdev);
+
+	misc_deregister(&lab->mdev);
+	ida_simple_remove(&labdev_ida, lab->id);
+	dev_info(&pdev->dev, "removed: id=%d\n", lab->id);
+	return 0;
+}
+
+static const struct of_device_id labdev_of_match[] = {
+	{ .compatible = "lubancat,lab-dev" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, labdev_of_match);
+
+static struct platform_driver labdev_driver = {
+	.probe  = labdev_probe,
+	.remove = labdev_remove,
+	.driver = {
+		.name           = "labdev",
+		.of_match_table = labdev_of_match,
+	},
+};
+module_platform_driver(labdev_driver);
+
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("platform driver demo: misc device + sysfs attributes");
+```
+
+**几个不能改的细节**
+
+| 位置 | 为什么 |
+|---|---|
+| `remove` 返回 `int` | 4.19 的 `platform_driver.remove` 是 `int (*)(struct platform_device *)`；写成 `void` 会报 `incompatible pointer type`（6.11 之后才改 `void`） |
+| `devm_kzalloc` 而不是 `kzalloc` | 用 devm 后 `remove`/失败路径都不用写 `kfree`，也天然避免"忘释放" |
+| `ida_simple_get` 分配 id | 同一 `compatible` 多节点时，`/dev` 名字必须唯一；用节点名当设备名会在无 `reg` 的节点上撞车 |
+| `platform_set_drvdata` 早于 `devm_device_add_group` | `show()` 里 `dev_get_drvdata()` 要能取到；顺序反了会拿到 `NULL` 直接 oops |
+| `misc_register` 失败走 `goto err_ida` | 此时 id 已经占用，不还回去会造成 id 泄漏，反复 `insmod` 后 id 一直涨 |
+
+##### 2.3.4 `devm_*` 与错误路径
+
+| 资源 | 申请的 API | 释放 |
+|---|---|---|
+| 内存 | `devm_kzalloc(dev, ...)` | 自动 |
+| 映射 | `devm_ioremap_resource(dev, res)` | 自动 |
+| GPIO | `devm_gpiod_get(dev, "led", ...)` | 自动 |
+| 中断 | `devm_request_irq(dev, ...)` | 自动 |
+| 时钟 | `devm_clk_get(dev, NULL)` | 自动 |
+| sysfs 组 | `devm_device_add_group(dev, ...)` | 自动 |
+| **misc/字符设备** | `misc_register()` / `cdev_add()` | **不自动**，手动 `misc_deregister` |
+| **设备树节点引用** | `of_find_node_by_*()` | **不自动**，`of_node_put()` |
+
+> **devm 的释放时机**：`probe` 返回非 0，或 `remove` 返回之后，内核按**申请的反序**统一释放。所以 `remove()` 里只写"必须手动收尾"的那几样（misc、ida），别再去 `kfree` devm 分配的东西——那会导致 double free。
+
+失败路径有两种写法，4.19 上推荐前者：
+
+```c
+/* 推荐：devm + goto 只处理非 devm 资源，层级清楚 */
+ret = misc_register(&lab->mdev);
+if (ret)
+	goto err_ida;
+```
+
+##### 2.3.5 sysfs 属性的三条规约
+
+1. **`show()` 返回的是"写进缓冲区的字节数"**，用 `scnprintf(buf, PAGE_SIZE, ...)`；返回 `-EINVAL` 之类会被 `cat` 直接报错。
+2. **不要在 `show()` 里 `msleep`、等锁、等硬件**：sysfs 读是同步的，卡住会连带卡住 `udev` 和 `systemd`。要耗时就在 `probe` 里预取、在 `show` 里只做格式化。
+3. **属性只读就用 `DEVICE_ATTR_RO`**：它会生成 `dev_attr_xxx`，读写自己实现 `DEVICE_ATTR_RW`，别手写 `struct device_attribute`——字段写错在 4.19 上是编译期报错，但 `show`/`store` 颠倒会静默跑飞。
+
+##### 2.3.6 实验 6：把 `labdrv` 升级成 `labdev`（分三步，别一次写完）
+
+**第 1 步：只加 misc 设备**——在实验 5 的 `labdrv.c` 上加 `mdev` 字段与 `labdev_read()`，`probe` 里 `misc_register`，`remove` 里 `misc_deregister`。上板 `cat /dev/labdev0` 能看到 `greeting=... magic=0x...` 就算过。
+
+**第 2 步：加两个 sysfs 属性**——`devm_device_add_group` + `DEVICE_ATTR_RO`。先 `insmod` 后 `ls /sys/devices/platform/lab-dev0/`，能看到 `greeting`/`magic` 两个文件。
+
+**第 3 步：加第二个节点**，验证多实例隔离。overlay 写法与实验 2 一致（`/plugin/` + `fragment` + `target-path`），加两个节点：
+
+```dts
+/dts-v1/;
+/plugin/;
+
+/ {
+	fragment@0 {
+		target-path = "/";
+
+		__overlay__ {
+			lab_dev0: lab-dev0 {
+				compatible = "lubancat,lab-dev";
+				greeting = "hello from node0";
+				magic-number = <0x1234>;
+				status = "okay";
+			};
+
+			lab_dev1: lab-dev1 {
+				compatible = "lubancat,lab-dev";
+				greeting = "hello from node1";
+				magic-number = <0x5678>;
+				status = "okay";
+			};
+		};
+	};
+};
+```
+
+> 两个节点都用 `lubancat,lab-dev` 匹配同一个驱动，但 `greeting`/`magic-number` 不同。**这就是设备树的核心价值**：一份驱动代码，靠 dts 描述出多个实例，不用改一行 C。
+
+编 dtbo、放 `/boot/dtb/overlay/`、uEnv 加 `dtoverlay=`、重启的完整流程见 **2.2.12 实验 2**，不重复。
+
+##### 2.3.7 负向实验（三条，各 5 分钟）
+
+| # | 改法 | 预期现象 | 说明 |
+|---|---|---|---|
+| ① | `probe` 开头加 `return -EPROBE_DEFER;` | `dmesg` 反复出现 defer 提示；`/sys/kernel/debug/devices_deferred` 里能看到 `lab-dev0`；`/dev/labdev0` 不出现 | defer 是"稍后再试"，不是失败；删掉这行重编即恢复 |
+| ② | `probe` 在 `misc_register` 之后加 `return -EINVAL;` | `insmod` 返回错误，`/dev/labdev0` 与 sysfs 属性都不存在，**且没有 id 泄漏**（连续 `insmod` 多次，`dmesg` 里 id 始终从 0 开始） | 验证 devm 自动回收 + `goto` 手动回滚是否写对 |
+| ③ | 把 `lab->mdev.name` 写死成 `"labdev0"`，加载两个节点 | 第二个实例 `misc_register` 失败，`dmesg` 报 `-EBUSY` | 名字必须唯一，这就是用 `ida` 的原因 |
+
+##### 2.3.8 常见报错对照
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| `misc_register failed: -16` | `/dev` 名字重复（`-EBUSY`） | 用 `ida` 分配 id，或检查是否有残留模块 |
+| `cat /dev/labdev0` 报 `Operation not permitted` | 设备节点权限 | `mdev.mode = 0666`，或写 udev 规则 |
+| `show()` 里 `dev_get_drvdata()` 返回 `NULL` | 忘了 `platform_set_drvdata` 或顺序颠倒 | 见 2.3.3 表格最后一行 |
+| `insmod` 成功但 `/dev` 里没有节点 | `misc_register` 被跳过（提前 `return`） | `dmesg` 看 `labdev` 前缀的日志 |
+| `rmmod` 报 `Resource temporarily unavailable` | 设备还被打开着（`cat` 没退出） | 先 `lsof /dev/labdev0`，关掉再卸 |
+| `probe` 里 `dev_err` 打了但看不出是哪个节点 | 用了裸 `pr_err` | 一律 `dev_err(dev, ...)`，前缀自带设备名 |
+
+##### 2.3.9 本步骤验收（全过才进 2.4）
+
+- [ ] `insmod` 后 `dmesg` 出现 `probe ok: node=/lab-dev0 id=0 dev=/dev/labdev0`
+- [ ] `cat /dev/labdev0` 输出 `greeting=hello from node0 magic=0x1234`
+- [ ] `cat /sys/devices/platform/lab-dev0/greeting` 与 `.../magic` 各返回一行
+- [ ] 两个节点同时加载，`/dev/labdev0`、`/dev/labdev1` 并存，各自读出的 `greeting` 不同
+- [ ] `rmmod` 后 `/dev` 节点消失、`ida` 归零（再 `insmod` 仍是 `id=0`）
+- [ ] 三条负向实验都复现过，能解释每个现象的成因
+- [ ] 能口述"probe 不执行的三种原因"以及怎么逐层倒退定位
+
+##### 2.3.10 与下一步的衔接
+
+2.4 起给这个驱动接上真实硬件：`devm_gpiod_get()` 取 LED 引脚、`pinctrl` 配复用、中断处理按键。届时的 `labdev` 骨架**不用重写**，只在 `probe` 里加资源申请、在 `remove` 里确认 devm 已覆盖——这正是本节把"资源管理"拎出来单练的原因。
 
 #### 步骤 2.4 pinctrl 与 GPIO（3 天）
 
@@ -2963,7 +3251,7 @@ git add code/ ; git commit -m "feat(driver): <改了什么>" ; git push
 
 ## 十一、会话进展与待办
 
-> 记录时间：2026-11-10 23:45（Asia/Shanghai）。本节是活文档：完成一项就勾掉，新确认的事实补进 11.1，新决策补进 11.2。
+> 记录时间：2026-11-10 23:45（Asia/Shanghai），**2026-12-05 同步更新**。本节是活文档：完成一项就勾掉，新确认的事实补进 11.1，新决策补进 11.2。
 
 ### 11.1 实测输出存档（原始摘录，均可复现）
 
@@ -3016,11 +3304,21 @@ $ sudo ls /boot/dtb/overlay/
 
 ### 11.3 待办清单（按优先级，未完成）
 
+> 2026-12-05 同步：实验 2（`lab_hello` 上板）、实验 3（`i2c3` 改 `okay`）完成后重排。**下一条要动的是 2.3**。
+
+**仍未完成**
+
 - [ ] **备份校验（唯一有真实风险的项）**：`findmnt -T /mnt/tfcard` + `tar -tzf` 条目统计；要求 `media=0` 且 `boot>0`，否则重做备份
-- [ ] **overlay 目录定性**：`sudo ls -la /boot/dtb/overlay/`（空 vs 不存在，结论不同）
-- [ ] **uEnv 内容核对**：`grep -vE '^[[:space:]]*#' uEnvLubanCat2N-V3.txt` 看有无指向不存在文件的 `dtoverlay`
-- [ ] **40pin 总线状态**：`ls /dev/i2c-* /dev/spidev* /dev/ttyS*`，决定是否必须编 overlay
+- [ ] **40pin 总线状态**：`ls /dev/i2c-* /dev/spidev* /dev/ttyS*` —— I2C3 已由实验 3 出现在 `/dev/i2c-3`，SPI3、UART 还没核过
 - [ ] 板端 `sudo apt install linux-headers-4.19.232`，`ls /lib/modules/$(uname -r)/build/Makefile` 通过
+- [ ] 板端 `dtc -I dtb -O dts /boot/dtb/rk3568-lubancat-2n-v3.dtb` 反编译**主 dtb** 存档：overlay 侧已确认 I2C3 变 `okay`，但主 dtb 的原始 `status` 值得留底（2.2.8）
+- [ ] SSD1306 接线 + `i2cdetect -y 3` 扫到 `3c`（阶段 3 的 3.2 节要用）
+- [ ] 实验 6：按 2.3.6 把 `labdrv` 升级成 `labdev`（misc 设备 + 两个 sysfs 属性 + 双节点多实例）
+
+**已完成**（留档，便于回看时间线）
+
+- [x] **overlay 目录定性**（2026-12-05，实验 2 间接证实）：`lab_hello.dtbo` 放进 `/boot/dtb/overlay/` 后 uEnv 引用即生效，说明目录存在且 U-Boot 可读
+- [x] **uEnv 内容核对**（2026-12-05，实验 2/3）：两次改写 `uEnvLubanCat2N-V3.txt` 的 `dtoverlay=` 行并重启生效，路径规则（不带 `/boot`）已验证
 - [x] 云主机：源码已 clone（`stable-4.19-rk356x` + 例程）；依赖与工具链改为在 Docker `ubuntu:20.04` 容器内安装（见第十二节）
 - [x] **内核编译成功**（2026-11-15）：`Image` 25M、`Module.symvers` 698K、`kernelrelease=4.19.232`、`grep -c Error`=0
 - [x] **`hello.ko` 在板上 `insmod` 成功**（2026-11-15，`dmesg` 输出 `Hello World Module Init`；阶段 0 毕业）
@@ -3029,8 +3327,6 @@ $ sudo ls /boot/dtb/overlay/
 - [x] **WSL2 本地编译环境打通**（2026-12-05）：Ubuntu 20.04（gcc 9.4）+ `gcc-aarch64-linux-gnu`；`git archive` 取干净源码 241 MB；`modules_prepare` 后 `kernelrelease=4.19.232`；自编 `hello.ko` 上板 `insmod/rmmod` 正常。发行版已迁到 `D:\wsl\ubuntu-20.04`（vhdx 1.27 G）
 - [x] **第一个 overlay 上板生效**（2026-12-05，实验 2）：`lab_hello.dtbo` 走 uEnv → 重启 → `/proc/device-tree/lab_hello` 可见，`greeting`/`magic-number` 读回一致。**configfs 路线证实不可用**（4.19 无 `drivers/of/configfs.c`），全流程改为 uEnv
 - [x] **改 status 的 overlay**（2026-12-05，实验 3）：`i2c3` 从 `disabled` 改为 `okay`，重启后 `status` 读到 `okay`、`/dev/i2c-3` 出现，且与 `lab_hello` 两个 overlay 并存
-- [ ] 板端 `dtc -I dtb -O dts /boot/dtb/rk3568-lubancat-2n-v3.dtb` 反编译一次，确认 40pin I2C3 的 `status`
-- [ ] SSD1306 接线 + `i2cdetect -y 3` 扫到 `3c`
 
 ### 11.4 进展日志
 
@@ -3046,16 +3342,18 @@ $ sudo ls /boot/dtb/overlay/
 | 2026-12-05 | **WSL2 本地链路打通**：装 Ubuntu 20.04（gcc 9.4）→ 发行版迁 `D:\wsl\ubuntu-20.04`（vhdx 1.27 G）→ 云上 `git archive` 出 241 MB 干净源码 → `lubancat2_defconfig` + `modules_prepare` → `kernelrelease=4.19.232` → 自编 `hello.ko` 上板 `insmod/rmmod` 正常。踩坑：`wsl --install` 的用户名/密码提示要人工输入（**密码不回显**）、首次启动继承 Windows 的 `/mnt/c/...` 当前目录、`wsl` 是 Windows 命令不能在 Linux 里跑 |
 | 2026-12-05 | 同步补写纪实文档**第十五章**（WSL 从零到第一个 `.ko`：两个脚本、7 个 WSL 坑、17 条报错对照）与**第 10 节**（VS Code Remote-WSL 看内核代码） |
 | 2026-12-05 | **大纲全篇审计与纠错**：清掉 6 处 configfs 残留（安全边界、实验 5 验收、失败对照表、2.2.13 验收、决策 11、11.5 入口）；补 U-Boot 侧 `fdt apply` 机制与多 overlay 顺序语义、`fdtoverlay` 离线验证、实验 5 的 Makefile/上板/三种负向实验、`i2c-tools` 装法、多 overlay 收尾；旧 IP `192.168.1.18` 改 `192.168.1.8` |
+| 2026-12-05 | **大纲进度同步 + 2.3 展开**：11.3 按实验 2/3 结果重排，11.5 三个入口改为 2.3 → 40pin 接线 → 备份校验，11.6 更正云主机内存为 2 GiB；2.3 由 5 条要点扩为完整章节（`labdev` 完整代码、`devm` 错误路径、sysfs 规约、双节点多实例、三条负向实验、验收清单） |
 
 ### 11.5 下次继续的三个入口
 
-1. **阶段 2.2 动手**：`dtc -I dtb -O dts` 反编译板上的 dtb，确认 40pin I2C3 的 `status`（步骤 2.2.8）；
-2. **写 overlay 并上板**：新建节点 + 改一个 `status`，走 `/boot/dtb/overlay/` + uEnv + 重启（机制见 2.2.9，步骤见 2.2.12 实验 2–3）；调语法阶段用 `fdtoverlay` 离线验证，不必每轮都重启；
-3. **进 2.3**：写 platform 驱动认领该节点，`compatible` 对上后在 `probe` 里 `dev_info` 打印 `greeting`/`magic-number`（实验 5 已备好代码、Makefile 与三种负向实验）；
+1. **进 2.3 platform 驱动**：在实验 5 的 `labdrv` 骨架上继续做"真能用的驱动"——`probe` 里 `misc_register` 出 `/dev/labdev0`、`devm_device_add_group` 暴露 `greeting`/`magic`，再用双节点 overlay 验证多实例（代码与三步走见 2.3.3–2.3.6）；
+2. **40pin 接线核对**：按 V3 丝印确认 I2C3/SPI3 的排针位置，接上 SSD1306 后 `i2cdetect -y 3` 扫到 `3c`（阶段 3 的 3.2 节要用）；
+3. **备份校验（唯一有真实风险的项）**：`findmnt -T /mnt/tfcard` + `tar -tzf` 条目统计，`media=0` 且 `boot>0` 才算合格，否则重做备份。
 
 ### 11.6 尚缺的信息
 
-- 云主机：Ubuntu **24.04.4 LTS**、2 vCPU / 1.6 GiB / 40G 系统盘、root 登录，公网 IP `8.148.180.123`（板子主动来拉产物）；
+- 云主机：Ubuntu **24.04.4 LTS**、2 vCPU / **2 GiB** / 40 GB 系统盘、root 登录，公网 IP `8.148.180.123`（板子主动来拉产物）。**2 GiB 是硬瓶颈**：宿主机直接全量编译必 OOM，只能走 Docker + swap（第十二节）；日常编译建议放本机 WSL。
+- 本机：Intel Core Ultra 5 125H（18 逻辑核）/ 16 GB 内存 / WSL2 Ubuntu 20.04（发行版在 `D:\wsl\ubuntu-20.04`），已能独立编 `.ko` 并上板（纪实文档第十五章）。
 - 40pin 接线：总线侧已定（I2C5 主 dts 已 `okay`、I2C3 需 overlay、SPI3 走 `-m1`），但具体排针编号要按 V3 丝印图核一遍；
 - TF 卡上 `/mnt/tfcard` 与 `/media/usb0` 是否为同一挂载点。
 
