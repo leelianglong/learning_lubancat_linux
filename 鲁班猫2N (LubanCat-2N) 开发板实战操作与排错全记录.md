@@ -2,7 +2,7 @@
 
 本文档完整总结了在配置鲁班猫2N（Debian 10 XFCE桌面版）过程中，从硬件连接、网络调试、远程控制到系统备份的完整流程，并详细记录了历史报错与解决方案。
 
-> 2026-11 起补充了**云主机编译环境**与**驱动模块上板流程**（第八～十二章），以及**内核符号查看**与**Docker 命令解释**（第十三～十四章）。本文档只记"实际操作与踩坑"，学习路线与完整可复现 Runbook 见同目录《鲁班猫2N-Linux驱动开发学习大纲.md》，两边不重复。
+> 2026-11 起补充了**云主机编译环境**与**驱动模块上板流程**（第八～十二章），以及**内核符号查看**与**Docker 命令解释**（第十三～十四章）；2026-12 补**WSL2 本地编译环境**（第十五章，从装系统到编出第一个 `.ko`）与**设备树/overlay 上板踩坑**（第十六章，阶段 2）。本文档只记"实际操作与踩坑"，学习路线与完整可复现 Runbook 见同目录《鲁班猫2N-Linux驱动开发学习大纲.md》，两边不重复。
 
 ## 目录
 
@@ -20,6 +20,8 @@
 - [十二、 代码同步与提交仓库](#十二-代码同步与提交仓库)
 - [十三、 内核符号与定义查看](#十三-内核符号与定义查看)
 - [十四、 Docker 命令解释](#十四-docker-命令解释)
+- [十五、 WSL2 本地编译环境（从零到第一个 .ko）](#十五-wsl2-本地编译环境从零到第一个-ko)
+- [十六、 设备树与 overlay 上板（阶段 2）](#十六-设备树与-overlay-上板阶段-2)
 
 ---
 
@@ -44,6 +46,7 @@
 *   **硬件**：网线插入板载千兆网口（HanRun Hy91130A）。系统识别为 `eth0`。
 *   **初期故障**：`ip addr` 显示 `eth0` 为 `UP,LOWER_UP` 但只有 IPv6，无 IPv4 地址，导致 `apt update` 报错 `Temporary failure resolving`。
 *   **解决**：通过 `sudo dhclient eth0` 或 `nmtui` 重新请求 DHCP，成功获取 IP `192.168.1.18`。此时 `route -n` 显示默认网关为 `192.168.1.1`。
+*   **⚠️ IP 是 DHCP 给的，会变**：2026-12 实测同一块板、同一个路由器，地址已经变成 **`192.168.1.8`**（Windows PC 是 `192.168.1.10`）。所以任何命令里都不要写死 IP——每次先 `ip addr show eth0` 确认，或去路由器 DHCP 租约表查。写成旧地址的症状就是 `scp` / `ssh` 一直 `Connection timed out`，很容易误判成"板子挂了"。
 *   **注意**：如果 `ping 114.114.114.114` 通但 `ping baidu.com` 不通，需执行 `echo "nameserver 114.114.114.114" | sudo tee /etc/resolv.conf` 修复 DNS。
 
 ### 2. USB RNDIS 直连 (Windows 11 兼容性排错)
@@ -57,7 +60,7 @@
 ## 三、 SSH 远程登录与文件传输
 
 ### 1. SSH 连接与左侧文件树
-*   **使用 IP**：在 MobaXterm 中，**必须使用 IP 地址（如 `192.168.1.18`）连接**，不要用主机名 `lubancat`。用主机名会导致 SFTP 解析失败，左侧不显示文件树目录。
+*   **使用 IP**：在 MobaXterm 中，**必须使用 IP 地址（如 `192.168.1.18`，2026-12 实测为 `192.168.1.8`）连接**，不要用主机名 `lubancat`。用主机名会导致 SFTP 解析失败，左侧不显示文件树目录。
 *   **连接参数**：用户名 `cat`，密码 `temppwd`。
 *   **文件树优势**：连接成功后左侧自动显示 SFTP 目录，可直接拖拽上传/下载文件，双击可直接用自带编辑器修改代码。
 
@@ -676,6 +679,7 @@ ks "cdev_add"
 并**不要**点 "C/C++: Rescan Workspace"（会把内核几万文件全解析，内存吃紧）。
 
 > 备选索引方案：`apt install universal-ctags` 后在 `kernel/` 里 `ctags -R --languages=C,Asm .`，生成 `tags`，配 `Ctags Support` 扩展；不依赖编译参数，最省内存。
+> WSL 场景下同样这套配置，另见**第十五章第 10 节**（Remote-WSL 打开方式、inotify 上限、`\\wsl$` 为什么不能用）。
 
 ---
 
@@ -770,4 +774,857 @@ docker exec -it kbuild bash -lc "cd /work/... && make KERNEL_DIR=$PWD/../../kern
 ### 7. 一句话记住
 
 > `docker exec` = "进到已经在跑的那个环境里做一件事"；`-it` 是"像开终端一样做"，`-d` 是"丢后台做"；`/work` 是宿主机 `/root/usercode` 的镜像路径。
+
+---
+
+## 十五、 WSL2 本地编译环境（从零到第一个 .ko）
+
+> 本章是**备选方案**。主线仍是云主机 + Docker（第八～九章），WSL 只在"云主机不可用 / 想完全本地 / 断网"时用。
+> 整章按 **Ubuntu 20.04 + gcc 9.4** 写，因为 4.19 内核在 gcc ≥ 12 下会因 `-Wdangling-pointer` 直接翻车（第九章第 1 节踩过两次）。
+
+### 1. 先算清楚取舍
+
+| 维度 | 阿里云 ECS 2C / 1.6G（现用） | WSL2 本地（8 核 / 8G） |
+|---|---|---|
+| 费用 | 按量计费 | 0 |
+| 首次搭环境 | 30–60 min（含 Docker 容器） | 30–45 min |
+| 全量编内核 | 要靠 `swappiness` + `KBUILD_LDFLAGS` 才不 OOM，40–60 min | 内存够，20–40 min |
+| 只编模块 | 秒级 | 秒级 |
+| **产物到板子** | 板子直接 `scp` 拉 | **WSL 主动推**（`scp hello.ko cat@板IP:/tmp/`），NAT 只挡入站 |
+| 断网可用 | 否 | 是 |
+| 数据位置 | 云上 | 本机 |
+
+**结论**：日常用云；WSL 用来"离线兜底 + 本地快编"。它唯一的结构性短板是产物传输（见第 6.6 节的四种解法）。
+
+### 2. 安装 WSL2（Windows 侧，管理员 PowerShell）
+
+```powershell
+wsl --install -d Ubuntu-20.04
+wsl --set-default-version 2
+wsl -l -v                       # 确认 VERSION 列是 2
+```
+
+**为什么锁 20.04**：它自带 gcc 9.4，正好匹配 4.19 内核的编译要求。装 22.04/24.04 会拿到 gcc 11/13，典型症状是 `error, forbidden warning` + `-Wdangling-pointer`（第九章第 1 节）。
+
+#### 安装最后会停下来等你输入（不是卡住）
+
+`wsl --install` 自动下载、注册完成后，会自己启动一次新发行版做首次配置：
+
+```text
+Provisioning the new WSL instance Ubuntu-20.04
+This might take a while...
+Create a default Unix user account: ▊          ← 光标停在这里，等你输入
+```
+
+这一步**必须人工输入**，之后还有两次密码：
+
+| 提示 | 你要做的 | 注意 |
+|---|---|---|
+| `Create a default Unix user account:` | 输入 Linux 用户名，回车 | 全小写、不要空格/中文/数字开头，例如 `lilianglong`、`cat` |
+| `New password:` | 输入密码，回车 | **屏幕完全不显示**（连 `*` 都没有），不是卡住 |
+| `Retype new password:` | 再输一遍 | 两次不一致会重新来 |
+
+成功后会出现 `passwd: password updated successfully` 和提示符，形如：
+
+```text
+lilianglong@LAPTOP-V7S5NF0M:/mnt/c/Windows/system32$
+```
+
+⚠️ **注意看提示符里的路径**：如果是从"管理员 PowerShell（`C:\Windows\system32`）"里启动的，WSL 会**继承 Windows 的当前目录**，于是落在 `/mnt/c/Windows/system32` 而不是 `~`。后果很实际——接下来所有 `make`、`git clone` 都会落在 `/mnt/c` 上，正好撞上第 6.1 节那个"不要在 Windows 盘编译"的坑。
+
+第一件事永远是：
+
+```bash
+cd ~ && pwd        # 期望 /home/<你的用户名>
+```
+
+想让它以后直接从 home 启动，可以在 Windows Terminal 的 Ubuntu 配置里把 `startingDirectory` 设为 `~`。
+
+**怎么进 WSL（四个入口，任选一个）**
+
+| 入口 | 操作 | 备注 |
+|---|---|---|
+| **① PowerShell 里敲 `wsl`**（最省事） | 任意 PowerShell / CMD 窗口执行 `wsl` | 进的是**默认发行版**（`wsl -l -v` 里带 `*` 的那个）；`exit` 或 `Ctrl+D` 退回 Windows |
+| ② 开始菜单 | 搜 **Ubuntu 20.04 LTS** | 装完一般会有这个磁贴/条目 |
+| ③ Windows Terminal | 标题栏旁下拉箭头 → `Ubuntu-20.04` | Win11 默认装了 Windows Terminal |
+| ④ VS Code | 左下绿色 `><` → Connect to WSL | 见本章第 10 节 |
+
+找不到入口时，直接用 `wsl.exe -d Ubuntu-20.04` 也一定能进。
+
+**怎么判断"我现在在哪儿"**：
+
+```text
+PS C:\Windows\system32>              ← Windows（PowerShell）
+lilianglong@LAPTOP-XXXX:~$           ← Linux（WSL）
+```
+
+后者才是能跑 `apt`、`make`、`gcc` 的地方。**`wsl --shutdown` / `wsl -l -v` 只能在 `PS>` 提示符下跑，`whoami` / `df` 只能在 `$` 提示符下跑**——这是最容易来回搞混的一点。
+
+**但"装完了"和"配置完了"是两件事**：如果这个窗口被关掉、或按了 `Ctrl+C`，发行版可能已经注册却**没有默认用户**。此时终端里敲 `wsl` 会直接以 `root` 身份进来。用一条命令判断：
+
+```powershell
+wsl -l -v                                   # ① 发行版在不在、VERSION 是不是 2
+wsl -d Ubuntu-20.04 -e whoami               # ② 当前默认用户是谁
+wsl -d Ubuntu-20.04 -e cat /etc/os-release  # ③ 确认是 20.04
+```
+
+| `whoami` 输出 | 含义 | 下一步 |
+|---|---|---|
+| `lilianglong`（你的名字） | 用户已建好 | 直接进第 3 节跑 `wsl-setup.sh` |
+| `root` | 用户没建成 | 按下面三步补 |
+
+补建默认用户（`root` 身份下执行）：
+
+```bash
+adduser lilianglong                 # 会交互式问密码（这次会显示两次输入提示）
+usermod -aG sudo lilianglong        # 加进 sudo 组
+```
+
+再让 WSL 默认用这个用户：
+
+```bash
+sudo tee /etc/wsl.conf >/dev/null <<'EOF'
+[user]
+default=lilianglong
+EOF
+```
+
+```powershell
+wsl --terminate Ubuntu-20.04        # 必须重启发行版才生效
+wsl -d Ubuntu-20.04 -e whoami       # 再查，应输出 lilianglong
+```
+
+> 误按 `Ctrl+C` 或提前关窗口都会造成这种"只有 root"的状态，不影响使用，只是所有命令都得带 `sudo` 或一直是 root，不推荐。
+
+**装完先验三件事**：
+
+⚠️ **`wsl` 是 Windows 命令**，只能在 PowerShell / CMD 里跑；在 Ubuntu 终端里敲会得到 `wsl: command not found`——这不是装坏了。
+
+```powershell
+# Windows PowerShell 里
+wsl -l -v                        # 状态 Running/Stopped，VERSION 必须是 2
+```
+
+```bash
+# Ubuntu 终端里（判断是否 WSL2 用内核版本，不用 wsl 命令）
+whoami                            # 就是你刚才建的用户，不是 root
+cat /etc/os-release | head -2      # Ubuntu 20.04.x LTS（当前实测 20.04.6）
+uname -r                           # 含 microsoft-standard-WSL2 / 5.x 即 WSL2
+                                   # 若形如 4.4.0-19041-Microsoft 则是 WSL1
+gcc --version | head -1            # 9.4.0 —— 这是能用 4.19 的关键
+df -h ~                            # 内核树 + 产物要 10–15G
+```
+
+若 `VERSION` 显示 1：`wsl --set-version Ubuntu-20.04 2`（转换要几分钟）。
+
+#### 把发行版从 C 盘搬到 D 盘（可选，但建议做）
+
+**先澄清一个常见误解**：WSL 的磁盘是一个**动态增长**的 `ext4.vhdx`，默认**上限 1TB**，实际只占你真正用掉的量——本项目的内核树 8.2G + 编译产物 ≈ **15–20G**。所以**不需要预先"划"250G**，也没有"分配容量"这一步；要做的只是**把这个 vhdx 挪到 D 盘**。
+
+默认位置：
+
+```text
+C:\Users\<你>\AppData\Local\Packages\CanonicalGroupLimited.Ubuntu20.04onWindows_79rhkp1fndgsc\LocalState\ext4.vhdx
+```
+
+**WSL 3.0.5 自带 `--move`（本项目实测 `wsl --help` 里有 `--manage` + `--move`）**：
+
+```powershell
+wsl --shutdown                                   # 先全停，避免文件占用
+mkdir D:\WSL                                     # 目标目录先建好
+wsl --manage Ubuntu-20.04 --move D:\WSL\Ubuntu-20.04
+wsl -l -v                                        # 发行版还在，VERSION 仍是 2
+Get-ChildItem D:\WSL -Recurse -Filter ext4.vhdx | Select-Object FullName, @{n='GB';e={[math]::Round($_.Length/1GB,2)}}
+```
+
+执行完当前 WSL 会话会退出，重新打开即可，**数据、用户、已装的包都保留**。（本项目实跑输出就是一句 `操作成功完成。`）
+
+搬完必查三条：
+
+```powershell
+wsl -l -v                                                    # 发行版还在、VERSION=2
+Get-ChildItem D:\WSL -Recurse -Filter ext4.vhdx | Select-Object FullName
+Get-PSDrive C | Select-Object @{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}}   # C 盘应腾出对应空间
+```
+
+```bash
+whoami                          # 应仍是 lilianglong；若变 root 见下面的 wsl.conf 补救
+pwd                             # /home/lilianglong
+df -h /                         # ⚠️ 显示约 1.0T 是 vhdx 的"虚拟容量"，不是占用
+                                #    看 Used 那一列（通常 1–2G），这才是真占用
+```
+
+| 注意 | 说明 |
+|---|---|
+| 目标盘必须是 **NTFS 本地盘** | 网络盘 / FAT32 / exFAT 不支持 |
+| 迁移前别跑编译 | `wsl --shutdown` 会直接中断 |
+| 建议放 SSD | 机械盘上 `make -j8` 会慢到怀疑人生 |
+| 搬家不是"扩容" | C 盘省出来的是**实际占用**那部分 |
+
+**兜底方案（老版本没有 `--manage` 时）**：
+
+```powershell
+wsl --shutdown
+mkdir D:\WSL\backup
+wsl --export Ubuntu-20.04 D:\WSL\backup\ubuntu2004.tar
+wsl --unregister Ubuntu-20.04
+wsl --import Ubuntu-20.04 D:\WSL\Ubuntu-20.04 D:\WSL\backup\ubuntu2004.tar --version 2
+```
+
+⚠️ `--import` 之后**默认用户会变回 root**。补救：`wsl -d Ubuntu-20.04 -u root` 进去写 `/etc/wsl.conf`（见下面"补建默认用户"那节），或迁移前就写好该文件（`--export` 会带上它）。
+
+内存与 CPU 上限写在 `C:\Users\<你的用户名>\.wslconfig`（这个配置文件留在 C 盘没问题，和 vhdx 位置无关）：
+
+```ini
+[wsl2]
+memory=8GB
+processors=8
+swap=4GB
+```
+
+改完必须 `wsl --shutdown` 再启动才生效。
+
+### 3. 一次性环境脚本 `wsl-setup.sh`
+
+放 WSL 的 `~/` 下，`bash wsl-setup.sh`。幂等，可重复跑：
+
+```bash
+#!/usr/bin/env bash
+# WSL2 + Ubuntu 20.04：准备 4.19 内核的外部模块编译环境
+# 用法：bash wsl-setup.sh
+set -euo pipefail
+
+info() { printf '\n\033[1;32m==> %s\033[0m\n' "$*"; }
+die()  { printf '\n\033[1;31m[FAIL] %s\033[0m\n' "$*" >&2; exit 1; }
+
+# 1) 版本检查：4.19 只能用 gcc 9
+[ -r /etc/os-release ] || die "无法识别发行版"
+. /etc/os-release
+info "发行版：$PRETTY_NAME"
+case "$VERSION_ID" in
+  20.04) ;;
+  22.04|24.04) echo "[WARN] $VERSION_ID 的 gcc >= 11，编 4.19 大概率报 -Wdangling-pointer，建议改用 20.04" ;;
+  *) echo "[WARN] 未验证的版本：$VERSION_ID" ;;
+esac
+
+# 2) 不能在 Windows 盘上编译
+case "$PWD" in
+  /mnt/*) die "当前目录在 Windows 盘（$PWD）。源码请放 WSL 自己的 ext4 目录，例如 ~/lubancat" ;;
+esac
+
+# 3) 依赖
+info "安装依赖（约 200 MB，5–10 分钟）"
+sudo apt-get update
+sudo apt-get install -y --no-install-recommends \
+  build-essential git bc bison flex libssl-dev libelf-dev libncurses-dev \
+  device-tree-compiler u-boot-tools rsync cpio kmod file \
+  gcc-aarch64-linux-gnu python3 python-is-python3
+
+# 4) 自检
+info "自检"
+for t in make gcc bc bison flex dtc rsync cpio file; do
+  command -v "$t" >/dev/null 2>&1 || die "缺少命令：$t"
+done
+for t in aarch64-linux-gnu-gcc python; do
+  command -v "$t" >/dev/null 2>&1 || die "缺少命令：$t（python 需要 python-is-python3）"
+done
+
+printf 'gcc        : %s\n' "$(gcc --version | head -1)"
+printf 'cross gcc  : %s\n' "$(aarch64-linux-gnu-gcc --version | head -1)"
+printf 'dtc        : %s\n' "$(dtc --version 2>&1 | head -1)"
+printf 'python     : %s\n' "$(python --version 2>&1)"
+printf 'CPU 核数   : %s\n' "$(nproc)"
+printf '内存       : %s\n' "$(free -h | awk '/^Mem:/{print $2}')"
+printf '磁盘剩余   : %s\n' "$(df -h "$HOME" | awk 'NR==2{print $4}')"
+
+info "环境就绪。下一步：第 4 节 clone 内核源码"
+```
+
+### 4. 内核源码与准备
+
+**源码事实**（2026-12-05 云上实测）：
+
+| 项 | 值 |
+|---|---|
+| 仓库 | `https://github.com/LubanCat/kernel.git` |
+| 分支 | `stable-4.19-rk356x`（HEAD `cc8a78b54`） |
+| 云上工作树体积 | **8.2 G**（其中 `.git` 244 M，编译产物约 6.7 G，含 **12,930 个** `.o`/`.cmd`） |
+
+所以**不要整包拷 8.2 G**，用 `git archive` 导一份"干净源码"——只含仓库里被跟踪的文件，没有 `.git`、没有编译产物：
+
+```bash
+# 云上执行（实测 42 秒生成，产物 241 MB）
+cd /root/usercode/lubancat-driver
+git -C kernel archive --format=tar.gz --prefix=kernel/ -o /root/kernel-src.tgz stable-4.19-rk356x
+ls -lh /root/kernel-src.tgz          # -rw-r--r-- 241M
+```
+
+```bash
+# WSL 里执行
+mkdir -p ~/lubancat && cd ~/lubancat
+scp root@8.148.180.123:/root/kernel-src.tgz .
+tar -xzf kernel-src.tgz              # --prefix=kernel/ 会解出 kernel/ 目录
+du -sh kernel                        # 约 1.3 G
+ls kernel/arch/arm64/configs/lubancat2_defconfig    # 确认是这块板的 BSP
+```
+
+> 备选：WSL 能顺畅访问 GitHub 时可以直接 clone（`.git` 是浅克隆 244 M + 工作树 1.3 G ≈ 1.5 G，国内经常断）：
+> `git clone --depth 1 -b stable-4.19-rk356x https://github.com/LubanCat/kernel.git kernel`
+>
+> 注意：`git archive` 出的包**不含**云上的 `.config` 和 `Module.symvers`，所以下面必须自己跑一次 `defconfig`；好处是干净、体积只有 241 M。
+
+配置与编译：
+
+```bash
+# ① 生成 .config（干净源码必须做；用 git archive 的包就属于这种）
+make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- lubancat2_defconfig
+
+# ② 只要编模块 → 快路径，3–5 分钟
+make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- modules_prepare
+
+# ③ 还要 Image / dtb → 完整路径，20–40 分钟
+make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" Image dtbs modules
+```
+
+验收三条，缺一不可：
+
+```bash
+make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- kernelrelease   # 必须输出 4.19.232
+ls -l arch/arm64/boot/Image                                      # 存在（约 25M）
+ls -l Module.symvers 2>/dev/null || echo "没有 Module.symvers（走 modules_prepare 的正常现象，见下）"
+```
+
+> **实测记录（2026-12-05，WSL2 Ubuntu 20.04 / gcc 9.4）**：`modules_prepare` 跑完最后一行是 `HOSTCC scripts/extract-cert`，紧接着 `make ... kernelrelease` 输出 **`4.19.232`**——这一步过了，就说明交叉工具链、`.config`、架构头文件全部就位，可以编模块了。
+
+> **`modules_prepare` 不生成 `Module.symvers`**，之后编外部模块会出现
+> `WARNING: Symbol version dump ./Module.symvers is missing; modules will have no dependencies and modversions.`
+> 本板内核 `CONFIG_MODVERSIONS` 是 **off**（第十一章实测），不校验 CRC，所以这条警告**可以忽略**。要彻底消掉就跑第 ③ 步。
+
+### 5. 第一个模块：`hello.ko`
+
+目录结构：
+
+```text
+~/lubancat/hello/
+├── hello.c
+├── Makefile
+└── build-ko.sh     （可选，见下）
+```
+
+`hello.c`：
+
+```c
+#include <linux/module.h>
+#include <linux/kernel.h>
+
+static int __init hello_init(void)
+{
+	pr_info("hello: loaded, vermagic matching is the key\n");
+	return 0;
+}
+
+static void __exit hello_exit(void)
+{
+	pr_info("hello: unloaded\n");
+}
+
+module_init(hello_init);
+module_exit(hello_exit);
+
+MODULE_LICENSE("GPL");
+MODULE_AUTHOR("lubancat");
+MODULE_DESCRIPTION("first out-of-tree module");
+```
+
+`Makefile`（**注意：缩进必须是 Tab**）：
+
+```make
+obj-m += hello.o
+
+KDIR          ?= $(HOME)/lubancat/kernel
+ARCH          ?= arm64
+CROSS_COMPILE ?= aarch64-linux-gnu-
+
+all:
+	$(MAKE) -C $(KDIR) ARCH=$(ARCH) CROSS_COMPILE=$(CROSS_COMPILE) M=$(CURDIR) modules
+
+clean:
+	$(MAKE) -C $(KDIR) ARCH=$(ARCH) CROSS_COMPILE=$(CROSS_COMPILE) M=$(CURDIR) clean
+```
+
+`build-ko.sh`（在模块目录里跑，省得每次敲长命令）：
+
+```bash
+#!/usr/bin/env bash
+# 用法：bash build-ko.sh
+set -euo pipefail
+
+KDIR="${KDIR:-$HOME/lubancat/kernel}"
+ARCH=arm64
+CROSS=aarch64-linux-gnu-
+
+[ -f "$KDIR/Makefile" ] || { echo "KDIR 不对：$KDIR"; exit 1; }
+[ -f Makefile ]         || { echo "当前目录没有模块 Makefile"; exit 1; }
+
+echo "KDIR = $KDIR"
+make -C "$KDIR" ARCH=$ARCH CROSS_COMPILE=$CROSS M="$PWD" modules
+
+echo
+echo "=== 产物 ==="
+ls -l ./*.ko
+echo
+echo "=== vermagic（必须与板上 uname -r 一致）==="
+for k in ./*.ko; do
+	printf '%s : ' "$k"
+	modinfo "$k" | awk -F': *' '/^vermagic/{print $2}'
+done
+```
+
+编译并核对：
+
+```bash
+cd ~/lubancat/hello
+bash build-ko.sh
+# 期望最后打印：hello.ko : 4.19.232 SMP mod_unload aarch64
+```
+
+> **实测通过（2026-12-05）**：WSL 里 `make` 输出 `CC [M] hello.o` → `MODPOST 1 modules` → `LD [M] hello.ko`，`modinfo` 的 vermagic 是 `4.19.232 SMP mod_unload aarch64`；`scp` 到板上后 `sudo insmod` 打印 `hello: loaded`、`sudo rmmod` 打印 `hello: unloaded`。**至此"WSL 编 → 推板 → insmod"整条链路打通**，阶段 1 的所有实验都可以在本地闭环。
+
+### 6. WSL 特有的坑（按踩到的概率排序）
+
+#### 6.1 在 `/mnt/c` 下编译
+
+症状：编译奇慢（跨 DrvFs 每次 IO 都走 9P 协议）、`make: *** missing separator`、可执行位丢失、Git 报大量文件被改。
+
+对策：**源码一律放 `~/`（ext4）**，需要给 Windows 看时用 `explorer.exe .` 打开目录，或拷一份到 `/mnt/c`。
+
+#### 6.2 CRLF 换行
+
+Windows 编辑器（记事本、未配置的 VS Code）保存的 `.sh` / `Makefile` / `.c` 会带 `\r`：
+
+```console
+$ ./build-ko.sh
+bash: ./build-ko.sh: /usr/bin/env: bad interpreter: No such file or directory
+$ make
+Makefile:2: *** missing separator.  Stop.
+```
+
+对策：
+
+```bash
+sed -i 's/\r$//' build-ko.sh Makefile *.c      # 就地转 LF
+file build-ko.sh | grep -q CRLF && echo 还有 CRLF
+
+# 预防：Git 不做自动转换
+git config --global core.autocrlf input
+```
+
+VS Code 连 WSL 时把文件编码设为 LF（`.vscode/settings.json` 里 `"files.eol": "\n"`）。
+
+#### 6.3 内存不够，链接 `vmlinux` 被 OOM 杀
+
+症状与云上一模一样：
+
+```text
+scripts/link-vmlinux.sh: line 101: ... Killed
+make: *** [Makefile:1174: vmlinux] Error 137
+```
+
+对策（按顺序）：
+
+```bash
+# ① 降并行度
+make ... -j4
+
+# ② 加大 .wslconfig 的 memory（改完 wsl --shutdown）
+
+# ③ 复刻云上的两招
+sudo sysctl -w vm.swappiness=100
+make ... KBUILD_LDFLAGS="--no-keep-memory --reduce-memory-overheads"
+```
+
+只编模块的话根本不会走到链接，不用管这条。
+
+#### 6.4 WSL 的虚拟磁盘只增不减
+
+`ext4.vhdx` 删了文件也不会自动缩小。内核树 + 产物约 **10–15 GB**，删源码后用：
+
+```powershell
+wsl --shutdown
+diskpart
+# diskpart> select vdisk file="C:\Users\<你>\AppData\Local\Packages\CanonicalGroupLimited.Ubuntu20.04onWindows_79rhkp1fndgsc\LocalState\ext4.vhdx"
+# diskpart> compact vdisk
+```
+
+路径里的包名随发行版不同，`Get-ChildItem $env:LOCALAPPDATA\Packages -Filter *Ubuntu*` 先确认。
+
+#### 6.5 时钟漂移
+
+睡眠唤醒后 `make` 会报 `warning: Clock skew detected. Your build may be incomplete.`。
+
+```bash
+sudo hwclock -s          # 从 RTC 同步；不行就 wsl --shutdown 重启
+```
+
+#### 6.6 产物怎么到板子：四条路线（Windows 与板子同局域网时最简单）
+
+WSL2 是 NAT：**板子主动连不进来**，但**出站不受影响**——所以 WSL 可以直接 `scp` 推给板子。按成本排序：
+
+| 路线 | 命令 | 评价 |
+|---|---|---|
+| **① WSL 直推板子**（首选） | WSL 里 `scp hello.ko cat@192.168.1.x:/tmp/` | 一条命令，最快；NAT 只挡入站 |
+| **② 经 Windows 中转** | WSL `cp` 到 `/mnt/c/…` → PowerShell `scp .\hello.ko cat@192.168.1.x:/tmp/` | Windows 自带 `scp.exe`（`C:\Windows\System32\OpenSSH\`），不用装任何东西 |
+| ③ 云主机中转（兜底） | WSL → 云 → 板子 | 依赖云在线；云有公网 IP 时最稳 |
+| ④ U 盘 / `explorer.exe .` | 拖文件 | 永远可行，最土 |
+
+先验证 ① 通不通：
+
+```bash
+# WSL 里
+ip route | head -3
+ping -c 2 192.168.1.x
+nc -vz 192.168.1.x 22                 # 或 ssh -o BatchMode=yes cat@192.168.1.x true
+```
+
+不通再退到 ②。
+
+**WSL → Windows 的三种搬法**：
+
+```bash
+cp hello.ko /mnt/c/Users/<你的用户名>/Desktop/    # 直接写 Windows 盘（KB 级文件，速度无所谓）
+explorer.exe .                                    # 用资源管理器打开当前 WSL 目录
+```
+
+Windows 端也可以在资源管理器地址栏直接输入：`\\wsl$\Ubuntu-20.04\home\<用户>\lubancat\hello\`。
+
+**Windows → 板子**（PowerShell，OpenSSH 客户端是系统自带的）：
+
+```powershell
+scp .\hello.ko cat@192.168.1.x:/tmp/
+# 图形界面：WinSCP / MobaXterm（本项目已用 MobaXterm 登板）
+```
+
+> ⚠️ **高频坑**：新版 OpenSSH（9.x）的 `scp` 默认走 SFTP 协议，老版 Debian 10 若没装 `openssh-sftp-server`，会报
+> `subsystem request failed`。两种解法：板子上 `sudo apt install openssh-sftp-server`，或命令加 `-O` 强制旧协议：`scp -O hello.ko cat@192.168.1.x:/tmp/`。
+
+> 传完核对一遍，别拿半截文件去 `insmod`：
+>
+> ```bash
+> sha256sum hello.ko            # WSL 或 Windows 侧
+> sha256sum /tmp/hello.ko       # 板上
+> ```
+
+#### 6.7 别把 WSL 里的 `localhost:22` 当成板子
+
+Windows 自带的 OpenSSH Server 或 Docker Desktop 可能占着 22 端口。WSL 里起 sshd 要换端口（`/etc/ssh/sshd_config` 改 `Port 2222`），否则 `ssh localhost` 连到的是 Windows。
+
+### 7. 常见报错对照表
+
+| 报错 | 根因 | 处理 |
+|---|---|---|
+| `/usr/bin/env: 'python': No such file` | 4.19 的脚本写死 `python` | `sudo apt install python-is-python3` |
+| `error, forbidden warning: list.h:63` / `-Wdangling-pointer` | gcc ≥ 12 对 4.19 的合法写法误报，而内核"警告即错误" | 换 Ubuntu 20.04（gcc 9.4），或 `make gcc-9` 指定 |
+| `init/Kconfig:17: syntax error` | 同上，缺 `python` 时 kconfig 解析异常 | 先解决 `python` |
+| `fatal error: openssl/ssl.h` | 缺 libssl | `sudo apt install libssl-dev` |
+| `fatal error: gelf.h` | 缺 libelf | `sudo apt install libelf-dev` |
+| `fatal error: curses.h` | 缺 ncurses | `sudo apt install libncurses-dev` |
+| `make: *** No rule to make target 'lubancat2_defconfig'` | 源码不是这块板的 BSP，或分支不对 | `git branch -a`；本板该文件在 `arch/arm64/configs/` |
+| `ERROR: Kernel configuration is invalid` | 没先 `defconfig`，或 `.config` 被清 | 重跑 `lubancat2_defconfig` |
+| `Killed` + `Error 137` | 链接阶段 OOM | 见 6.3 |
+| `modpost: missing MODULE_LICENSE()` | 源码没保存 / 真没写 `MODULE_LICENSE` | 保存后 `make clean && make`；确认日志里有 `CC [M] hello.o` |
+| `insmod: ERROR: could not insert module: Invalid module format` | **vermagic 不匹配**（内核版本或 config 不同） | `modinfo hello.ko \| grep vermagic` 对比板上 `uname -r` |
+| `insmod: ERROR: could not insert module: Unknown symbol in module` | 依赖的模块没先加载，或符号没 `EXPORT_SYMBOL` | `dmesg \| tail` 看是哪个符号；先 `insmod` 依赖 |
+| `bash: ./x.sh: /usr/bin/env: bad interpreter` | CRLF | 见 6.2 |
+| `Makefile:2: *** missing separator` | 用了空格缩进（必须 Tab），或 CRLF | 见 6.2 |
+| `rmmod: ERROR: Module xxx is not currently loaded` | `rmmod` 只接模块名，不接 `.ko` 路径 | `sudo rmmod hello` |
+| `Operation not permitted`（rmmod） | 没加 `sudo` | `sudo rmmod hello` |
+| `warning: Clock skew detected` | WSL 睡眠后时间跳变 | 见 6.5 |
+
+### 8. 从零到 `.ko` 的完整时序（照着抄）
+
+```bash
+# ① Windows PowerShell（管理员）
+wsl --install -d Ubuntu-20.04 && wsl --set-default-version 2
+
+# ② WSL 内
+bash wsl-setup.sh                                   # 装依赖 + 自检
+mkdir -p ~/lubancat && cd ~/lubancat
+git clone -b stable-4.19-rk356x <云上仓库地址> kernel  # 或 tar 包解压
+cd kernel
+make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- lubancat2_defconfig
+make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- modules_prepare
+make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- kernelrelease     # 4.19.232
+
+# ③ 写模块
+mkdir -p ~/lubancat/hello && cd ~/lubancat/hello
+#（写入 hello.c、Makefile）
+bash build-ko.sh                                    # 产出 hello.ko
+modinfo hello.ko | grep vermagic                    # 4.19.232 SMP mod_unload aarch64
+
+# ④ 上板（WSL 直推；推不动就拷到 Windows 再推）
+scp hello.ko cat@192.168.1.x:/tmp/
+sha256sum hello.ko                                  # 记下，板上核对
+# 板上：
+#   sha256sum /tmp/hello.ko
+#   sudo insmod /tmp/hello.ko
+#   dmesg | tail -3        → hello: loaded ...
+#   sudo rmmod hello
+#   dmesg | tail -3        → hello: unloaded
+```
+
+### 9. 与云主机的对照（什么时候切回云）
+
+| 事项 | 云主机 + Docker | WSL2 |
+|---|---|---|
+| `Image` 产物 | `arch/arm64/boot/Image`（25M，实测） | 同左 |
+| 内核 release | 4.19.232 | 4.19.232（必须一致） |
+| 产物到板子 | 板子直接 `scp` 拉 | WSL 主动推（`scp hello.ko cat@板IP:/tmp/`） |
+| 断点续编 | 容器常驻（`-dit`） | WSL 常驻，直接续 |
+| 出事影响 | 云主机磁盘满（第九章第 6 节） | Windows C 盘被 VHDX 吃掉 |
+
+**经验**：只要产物还要上板，云主机那条路就少一个环节；WSL 更适合"写代码 + 编模块 + 本地反复试"的热循环。
+
+### 10. 用 VS Code 看 WSL 里的内核代码
+
+**能，而且这是 WSL 方案最舒服的部分**：编辑器界面留在 Windows，文件读写、编译、语言服务全在 WSL 里跑，打开近 10 万文件（本项目源码实测 **96,638 个文件 / 6,101 个目录 / 8.2G**）的内核树几乎瞬间完成。
+
+#### 10.1 装什么
+
+| 装在哪 | 扩展 | 说明 |
+|---|---|---|
+| **Windows 侧** | **WSL**（`ms-vscode-remote.remote-wsl`） | 必需项，只装这一个 |
+| **WSL 侧**（远程） | C/C++（`ms-vscode.cpptools`），或 clangd | 扩展面板里点 "Install in WSL: Ubuntu-20.04" |
+
+⚠️ C/C++ 扩展装在 Windows 侧**对 WSL 文件不生效**——Remote 场景下扩展必须装在远端，和第十三章第 6 节云主机那条一模一样。
+
+#### 10.2 三种打开方式
+
+```bash
+# ① 最常用：WSL 终端里
+cd ~/lubancat && code .
+code ~/lubancat/kernel          # 也行
+```
+
+② VS Code 左下角的绿色 `><` → "Connect to WSL" → Open Folder
+③ `Ctrl+Shift+P` → `WSL: Connect to WSL`
+
+若提示 `code: command not found`（Windows 的 PATH 没被继承）：
+
+```bash
+export PATH="$PATH:/mnt/c/Users/<你的用户名>/AppData/Local/Programs/Microsoft VS Code/bin"
+```
+
+#### 10.3 千万不要用 `\\wsl$\...` 打开工作区
+
+`\\wsl$` 能看文件，但代价很大：
+
+| 问题 | 后果 |
+|---|---|
+| 走 9P 协议 | 打开内核树要几分钟，全文搜索极慢 |
+| 扩展跑在 Windows 侧 | 没有 `aarch64-linux-gnu-gcc`、没有 `make`，编译任务直接废 |
+| 权限与符号链接 | Git 大量误报"文件被修改"，`ln -s` 失效 |
+| 换行 | Windows 编辑器容易写出 CRLF（第 6.2 节的坑） |
+
+`\\wsl$` 只适合"临时把某个文件拖出来"。
+
+#### 10.4 推荐布局与多根工作区
+
+```text
+/home/<你>/lubancat/
+├── kernel/            ← 内核源码
+└── my_drivers/        ← 自己写的驱动
+```
+
+VS Code 里 `File → Add Folder to Workspace` 把两个都加进去，`Save Workspace As…` 存成 `lubancat.code-workspace`。这样 F12 从驱动跳到内核头文件不用切窗口。
+
+#### 10.5 C/C++ 配置直接沿用第十三章第 6 节那份
+
+那份 `c_cpp_properties.json` 的 `includePath` 前缀是 `${workspaceFolder}/kernel/...`，只要 WSL 里保持"`kernel/` 与 `my_drivers/` 同级"，**原样可用**。三个关键项别漏：`arch/arm64/include`、`defines: __KERNEL__`、`forcedInclude: autoconf.h`（`kernel/include/generated/autoconf.h` 存在的前提是编过一次内核）。
+
+#### 10.6 必调的两个性能项
+
+**（1）inotify 上限**——最容易踩的一个。内核树约 **9.7 万**文件，WSL 默认 watch 数不够（常见 8192/65536），VS Code 会弹：
+
+```text
+ENOSPC: System limit for number of file watchers reached
+```
+
+```bash
+sudo tee /etc/sysctl.d/99-vscode.conf >/dev/null <<'EOF'
+fs.inotify.max_user_watches=524288
+fs.inotify.max_user_instances=8192
+EOF
+sudo sysctl --system
+```
+
+> 参考值：本项目云主机实测只有 **12047**（`sysctl fs.inotify.max_user_watches`），在云上开整棵内核树同样会撞这个限制。
+
+**（2）排除构建产物**——否则搜索会被 `.o`、`.cmd` 淹没，`Ctrl+Shift+F` 一条 `struct cdev` 能翻出几百条噪声。
+
+#### 10.7 一份可直接用的 `.vscode/settings.json`
+
+```json
+{
+  "files.eol": "\n",
+  "files.trimTrailingWhitespace": true,
+  "files.insertFinalNewline": true,
+  "search.exclude": {
+    "**/*.o": true,
+    "**/*.ko": true,
+    "**/*.cmd": true,
+    "**/*.mod": true,
+    "**/*.mod.c": true,
+    "**/.tmp_versions": true,
+    "**/modules.order": true,
+    "**/Module.symvers": true,
+    "**/Documentation": true,
+    "**/.git": true
+  },
+  "files.watcherExclude": {
+    "**/*.o": true,
+    "**/*.cmd": true,
+    "**/.tmp_versions": true,
+    "**/.git/objects/**": true
+  },
+  "C_Cpp.errorSquiggles": "disabled"
+}
+```
+
+#### 10.8 F12 跳转的现实预期
+
+4.19 的内核树里**没有** `scripts/clang-tools/gen_compile_commands.py`（本项目云上源码实测，该目录不存在），所以拿不到 `compile_commands.json`。三条现实路线：
+
+| 方案 | 效果 | 代价 |
+|---|---|---|
+| `c_cpp_properties.json`（10.5） | 头文件、结构体、宏都能跳 | 少数重载函数跳不准 |
+| `universal-ctags` | 最省内存，按符号跳 | 不解析宏内部 |
+| `bear -- make` 生成 compile_commands | 最准 | 要先全量编一遍，慢 |
+
+```bash
+sudo apt install universal-ctags
+cd ~/lubancat/kernel && ctags -R --languages=C,Asm --exclude=Documentation .
+```
+
+#### 10.9 和"云上 Remote-SSH"的关系
+
+同一套用法，只是 Host 不同，两边可以并存：
+
+| | Remote-SSH（云） | Remote-WSL（本机） |
+|---|---|---|
+| 连接对象 | `root@8.148.180.123` | 本地 WSL 发行版 |
+| 依赖网络 | 要 | 不要 |
+| 打开大目录 | 看带宽 | 几乎瞬间 |
+| 扩展装在 | "Install in SSH: aliyun-dev" | "Install in WSL: Ubuntu-20.04" |
+| 产物到板子 | 板子自己来拉 | WSL 主动推（6.6 节） |
+
+> 一句话：**看代码用 Remote-WSL 最舒服，编译产物要上板时 WSL 直接 `scp` 推，云主机只在"人不在家 / 板子不在同一局域网"时才必需。**
+
+---
+
+## 十六、 设备树与 overlay 上板（阶段 2）
+
+> 时间：2026-12-05。目标是大纲 **2.2.12 的实验 2/3**（新建一个节点、把 i2c3 的 `status` 改 `okay`）。
+> 环境：板端 4.19.232，`/boot` 是独立分区 `mmcblk0p2`（124 M，剩 76 M），overlay 由 **U-Boot** 在启动时应用。
+> 格式沿用第十章：**只记实际踩到的与高风险未踩的**，正确步骤不在此重复——机制见大纲 2.2.9，命令见大纲 2.2.12。
+
+### 1. 最贵的一次误判：configfs 在这块板上根本不存在 【踩过】
+
+```console
+$ sudo mkdir -p /sys/kernel/config/device-tree/overlays/lab
+mkdir: cannot create directory '/sys/kernel/config/device-tree': Operation not permitted
+```
+
+排查按实际顺序走了三步：
+
+1. **先怀疑权限** → `sudo -i` 进去再试，仍然 EPERM。注意措辞是 `Operation not permitted` 而不是 `Permission denied`，加 sudo 也没用，这已经不像权限问题了；
+2. **再怀疑配置项** → `/boot/config-4.19.232` 里 `CONFIG_OF_OVERLAY=y`、`CONFIG_CONFIGFS_FS=y`，两个都开着，看起来"该有的都有"；
+3. **最后翻源码** → 云上 `kernel/drivers/of/Makefile` 里只有 `obj-$(CONFIG_OF_OVERLAY) += overlay.o`，`ls drivers/of/` 里**没有 `configfs.c`**。
+
+**根因**：`/sys/kernel/config/device-tree/` 这套运行时接口是 **v4.20** 才进主线的。4.19 的 `CONFIG_OF_OVERLAY=y` 只代表内核"能应用"overlay（U-Boot 阶段或 `of_overlay_fdt_apply()`），**不代表**存在这个用户态入口。
+
+三条比结论更值钱的教训：
+
+- **"配置项 =y" ≠ "接口存在"**。配置只说明代码编进去了，说明不了它在哪个文件系统里挂了什么入口。
+- 判断某个 sysfs/configfs 路径该不该存在，最快的办法是去源码 `ls` 对应目录，比翻 Kconfig、翻文档快一个数量级。
+- `EPERM` 与 `EACCES` 要分清：`Permission denied` 是权限；`Operation not permitted` 常常是**内核根本不支持这个操作**。
+
+**正确做法**：全部改 uEnv 路线（大纲 2.2.9 第 2 种）。代价是每轮一次 `reboot`，约 30 秒。
+
+### 2. uEnv 的两个高危操作（一次就能毁掉启动） 【未踩·高危】
+
+| 操作 | 后果 | 正确做法 |
+|---|---|---|
+| `echo 'dtoverlay=…' \| sudo tee /boot/uEnv/uEnvLubanCat2N-V3.txt`（**漏了 `-a`**） | `tee` 会把整个 uEnv **截断成这一行**，`bootargs` 等启动参数全丢，大概率开不了机 | 必带 `-a`；改前 `cp …{,.bak}`；改完 `cat` 从头看一遍 |
+| `sudo sed -i 's\|^dtoverlay=/dtb/overlay/lab_hello.dtbo\|#&\|' …` 少一个字符 | `sed` **静默不替换**（找不到就不改，不报错），重启后依旧生效，人会误以为"注释没用/overlay 卸不掉" | 改完必须复查：`grep -vE '^[[:space:]]*#' … \| grep dtoverlay`，为空才算真注释掉 |
+| 文件末尾没有换行就用 `>>` 追加 | `dtoverlay=…` 粘到上一行末尾，变成一条无效的混合行 | `tail -3` 看行边界；必要时先 `printf '\n' >>` 再追加 |
+
+**铁律**：改 uEnv 前 `cp` 一份 `.bak`；一次只改一行；改完 `cat` 校对。这条文件是启动路径上唯一"改错就开不了机"的东西。
+
+### 3. 路径写错不会报错，只是"没生效" 【未踩·高危】
+
+| 写法 | 实际结果 |
+|---|---|
+| `dtoverlay=/boot/dtb/overlay/x.dtbo` | 被拼成 `/boot/boot/dtb/…`，**找不到文件**（uEnv 里的路径相对 `/boot` 分区根） |
+| `dtoverlay=/dtb/overlay/x.dtbo` | ✅ 正确 |
+| `.dtbo` 只放在 `/tmp` | U-Boot 阶段还没有 Linux 的 `/tmp`，读不到 |
+| 行首带 `#` | 被当注释，静默不生效 |
+
+判据只有一条：重启后 `ls /proc/device-tree/<你的节点名>`，有就是生效了。
+
+### 4. `/proc/device-tree` 的三次误读 【踩过】
+
+| 看到的 | 当时以为 | 真相 |
+|---|---|---|
+| `ls /proc/device-tree/lab_hello` 打出 `compatible greeting magic-number name status` | "这不是我要的节点，好像出问题了" | `ls` 列出的是**属性名**，不是子节点。这些词就是属性，正好证明节点在 |
+| `cat …/greeting` 输出和下一个提示符粘在同一行 | "属性值后面有怪字符" | 字符串属性**不带结尾换行**，`cat` 后跟一个 `echo` 就正常 |
+| `hexdump -C …/magic-number` 显示 `00 00 12 34` | "我写的是 0x1234，怎么不对" | 数值属性是**大端**存储，`00 00 12 34` 就是 `0x1234` |
+
+> 这三条判据的完整说明在大纲 **2.2.12 实验 2** 的"三条经验"，此处只在"为什么会误读"这一层记录，不重复方法。
+
+### 5. `dtc` 的两个"没输出" 【踩过】
+
+| 命令 | 现象 | 根因 |
+|---|---|---|
+| `dtc -I dtb -o dts merge.dtb` | 屏幕空白，目录里却多出一个名叫 **`dts`** 的文件 | 小写 `-o` 是**输出文件名**，`-O` 才是输出格式，大小写敏感 |
+| `dtc -I dtb -O dts merge.dtb 2>/dev/null` | 什么都没有，以为命令正常执行 | 真正的 `FATAL ERROR: Unable to parse input tree` 在 **stderr**，被 `2>/dev/null` 吞掉了 |
+| `dtc -I dts -O dtb v3.dts` | `Error: …v3.dts:9.1-9 syntax error` | 真实板级 dts 第一行就是 `#include`，而 **dtc 不做 C 预处理**，得先 `cpp` 一遍（等价于 `make dtbs`） |
+
+一句话：**调试期永远先别重定向**，让 stderr 打出来再决定要不要屏蔽。
+
+### 6. 板上没有 `dtc` / `fdtget` 【踩过】
+
+```console
+$ fdtget -l /boot/rk-kernel.dtb /
+-sh: fdtget: command not found
+```
+
+`dtc` / `fdtget` / `fdtdump` 都属 **`device-tree-compiler`**（不是 `u-boot-tools`），板上默认没装；`Debian 10` 已 EOL，`apt` 常报 404。稳妥办法是下 buster 的 arm64 单包（整个包 246 KB，只依赖 `libc6 (>= 2.17)`），装法见大纲 **2.2.8 路线 B**。
+
+> 顺带一条：`hexdump` 在 `bsdmainutils` 包里，精简系统可能没有；`od -An -tx1` 是 coreutils 自带、一定有的替代。
+
+### 7. 两个 overlay 并存时的一次虚惊 【踩过】
+
+现象：实验 3 加上 `lab_i2c3` 之后，`/proc/device-tree/lab_hello` **还在**，一度以为"新的覆盖了旧的"或者"上一个坏了"。
+
+真相：uEnv 里多行 `dtoverlay=` 是**按行序依次 `fdt apply`**，各自新建/修改自己的节点，**互不覆盖、可以并存**。判据是 `grep -vE '^[[:space:]]*#' … | grep dtoverlay` 看有几行、`/proc/device-tree` 里各自的目录是否都在。
+
+顺序语义（后面的能引用前面新建的 label，反之不行）见大纲 **2.2.9 "多个 dtoverlay 的语义"**。
+
+### 8. 改坏了怎么救（应急预案） 【未踩·高危，但必须背下来】
+
+症状：`sudo reboot` 之后 SSH 上不去、`ping` 也不通。
+
+1. **接串口**：`1500000 8N1，流控 None`（第一章那套参数），看是卡在 U-Boot 还是内核；
+2. 能进 shell → `sudo cp /boot/uEnv/uEnvLubanCat2N-V3.txt.bak /boot/uEnv/uEnvLubanCat2N-V3.txt`，或只 `sed` 注释掉最近加的那一行，再 `reboot`；
+3. 进不去 shell → 在 U-Boot 阶段停住，改 `bootargs` 或换一份 dtb 启动；
+4. **全程不要动主 dtb**（`/boot/dtb/rk3568-lubancat-2n-v3.dtb`），这是最后一道保险。
+
+### 9. 这一阶段的时间实际花在哪
+
+1. **configfs 误判**（最久）——方向错了，后面所有尝试都是白费；
+2. `/proc/device-tree` 的三次误读——每次都要重新怀疑"overlay 是不是没生效"；
+3. `dtc -o` / `-O` 大小写——一个字母，排查半小时；
+4. **重启节奏**——每轮 30 秒，且必须真的重启（`cat /proc/uptime` 应只有几十秒），否则验证的是旧树。
+
+> 结论：阶段 2 的难点不在语法，而在**验证手段**。语法错了 dtc 会骂你；生效与否只能靠重启 + `/proc/device-tree` 两点确认。所以大纲 2.2.9 才补了 `fdtoverlay` 主机侧离线验证——把"每改一次就重启"降级成"确认无误后再重启一次"。
 

@@ -115,8 +115,10 @@ ls /lib/modules/$(uname -r)/build/Makefile     # 有输出即成功
 | 方案 | 适用 | 优点 | 代价 |
 |---|---|---|---|
 | **A. 阿里云服务器（已有，首选）** | 你有 Ubuntu 云主机 | 不占本地资源，可长期挂机跑编译；能编内核、dtb、dtbo、模块 | 只能编译不能上板测试；需把产物传回板子 |
-| B. WSL2（Win11，`wsl --install -d Ubuntu-22.04`） | 想在本机快速迭代 | 与板子同局域网，`scp` 最快 | 占本地磁盘 10–20G |
+| B. **WSL2**（`wsl --install -d Ubuntu-20.04`） | 想在本机快速迭代 / 云主机不可用时兜底 | 不花云费；8 核编内核 20–40 分钟；**和板子同局域网时可直接 `scp` 推给板子** | 占本地磁盘 10–20G；WSL2 是 NAT，板子连不进来（只能 WSL 主动推） |
 | C. VirtualBox / VMware | 习惯图形化 | 环境隔离 | 最慢，磁盘 ≥ 60G |
+
+> WSL 的完整脚本（装系统 → 依赖 → 内核准备 → 第一个 `.ko`，含 17 条报错对照与 7 个 WSL 专有坑）见同目录纪实文档 **第十五章**。**锁 Ubuntu 20.04（gcc 9.4）**：22.04/24.04 的 gcc 11/13 编 4.19 会撞 `-Wdangling-pointer`。
 
 **关键：Ubuntu 版本要配 gcc。** 4.19 内核在老编译器上最稳：Ubuntu 20.04（gcc 9）可用；**22.04 的 gcc 11 编 4.19 容易撞 `-Werror` 与头文件问题**。若云主机是 22.04，不要用 `apt` 的交叉编译器，直接用野火自带工具链（自包含，见下）。
 
@@ -175,7 +177,7 @@ make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j$(nproc)
 cd ~/lubancat-driver/linux_driver/01_helloworld
 make
 modinfo helloworld.ko        # 记下 vermagic 字段
-scp helloworld.ko cat@192.168.1.18:/home/cat/
+scp helloworld.ko cat@192.168.1.8:/home/cat/
 ```
 
 板端：
@@ -1377,6 +1379,12 @@ $ echo $?
 
 这条对比很重要：`&label` 打错 → 编译直接失败；`target-path = "/xxx"` 写错 → 编译通过、运行时静默不生效。**能用 `&label` 就别用 `target-path`。**
 
+⚠️ **一个必须记住的例外**：上面这个"报错"只发生在普通 dts（不带 `-@`）里。**overlay 用 `-@` 编译时，未定义的 label 引用不报错**，而是被写进 `__fixups__`，等加载时再由主 dtb 的 `__symbols__` 解析——所以 overlay 里 label 打错的后果是**加载时失败**（`Failed to find symbol`），不是编译失败：
+
+```bash
+fdtdump x.dtbo | grep -A3 __fixups__     # 看哪些 label 被留到加载时解析
+```
+
 **(5) phandle —— 编译后只剩数字。**
 `interrupt-parent = <&gic>;` 编成 dtb 后是 `interrupt-parent = <0x01>;`。反编译看到一堆数字是**正常现象**，那是"指向树里另一个节点"的引用编号。dtc 负责分配，overlay 应用时内核靠 `__fixups__` 重定位。
 
@@ -1861,6 +1869,26 @@ docker exec kbuild bash -c "dtc -I dtb -O dts /work/rk3568-lubancat-2n-v3.dtb > 
 > 装好后的验收（一行）：`fdtget -t x /boot/dtb/rk3568-lubancat-2n-v3.dtb / '#address-cells'` → 应输出 `2`。
 > `dpkg -i` 之后如果 `dpkg -l device-tree-compiler` 显示 `ii`，说明装好了；整个包 246 KB，`/boot` 只有 76 MB 剩余也不受影响（装在 `/usr`）。
 
+**顺带装 `i2c-tools`（阶段 3.2 的 `i2cdetect` 要用，现在先备好）**
+
+`i2cdetect` / `i2cget` / `i2cset` 都在 **`i2c-tools`** 包里，Debian 10 默认没装。装法与 dtc 完全同套路——**优先单包下载**，因为 buster 已 EOL，`apt` 多半 404：
+
+```bash
+# 路线 A：先试 apt（成功就到此为止）
+sudo apt update && sudo apt install -y i2c-tools
+command -v i2cdetect i2cdump i2cget i2cset          # 四个都应出现
+
+# 路线 B：apt 报 404 / Release file expired 时，直接下 buster 的 arm64 单包
+cd /tmp
+curl -s http://archive.debian.org/debian/pool/main/i/i2c-tools/ | grep -o 'i2c-tools_[^"]*_arm64\.deb' | tail -1
+#   ↑ 先用这行确认实际文件名（版本号会变），再照抄进下面那条 wget
+wget http://archive.debian.org/debian/pool/main/i/i2c-tools/i2c-tools_4.1-1_arm64.deb
+sudo dpkg -i i2c-tools_4.1-1_arm64.deb
+```
+
+> 验收：`i2cdetect -l` 列出的控制器编号应与 `ls /dev/i2c-*` 一致（本板实验 3 之后是 `i2c-0 / i2c-1 / i2c-3 / i2c-6`）。
+> 只依赖 libc，不需要额外装库；装不上也不阻塞阶段 2——它是阶段 3.2 扫 SSD1306 地址时才要用的。
+
 **一次看清所有总线是开是关（阶段 3 会反复用）**
 
 ```bash
@@ -1980,21 +2008,78 @@ done
 
 **跨 fragment 引用**（上面 `gpios = <&xl9535 3 ...>`）：`xl9535` 是 fragment@0 里新建的 label，dtc 会把它记入 `__fixups__`，应用 overlay 时由内核重定位。所以 dtbo 里看到的是数字，正常。
 
-**三种生效方式**：
+**三种生效方式**（⚠️ 第 3 种在本板不可用，原因见下）：
 
 1. **换主设备树（少用）**：把新 `.dtb` 拷到板上替换 `/boot/dtb/rk3568-lubancat-2n-v3.dtb`（`/boot/rk-kernel.dtb` 软链指向它），重启。切换用相对路径：`cd /boot && sudo ln -sf dtb/xxx.dtb rk-kernel.dtb`。
-2. **U-Boot 启动时叠 overlay（本板默认，推荐）**：编出 `.dtbo` → 拷到 `/boot/dtb/overlay/` → 在 `/boot/uEnv/uEnvLubanCat2N-V3.txt` 加一行 `dtoverlay=/dtb/overlay/你的.dtbo`（**行首不要有 `#`**）→ `sudo reboot`。
-3. **运行时 configfs（不用重启，调试最快）**：
+2. **U-Boot 启动时叠 overlay（本板唯一可用的标准方式）**：编出 `.dtbo` → 拷到 `/boot/dtb/overlay/` → 在 `/boot/uEnv/uEnvLubanCat2N-V3.txt` 加一行 `dtoverlay=/dtb/overlay/你的.dtbo`（**行首不要有 `#`**）→ `sudo reboot`。
+3. ~~运行时 configfs~~ —— **本板 4.19 内核没有这个接口**：
 
 ```bash
-ls /sys/kernel/config/device-tree/overlays        # 目录存在才能用（需 CONFIG_OF_OVERLAY + CONFIG_CONFIGFS_FS）
-sudo mkdir /sys/kernel/config/device-tree/overlays/myled
-sudo cat /tmp/my-led.dtbo > /sys/kernel/config/device-tree/overlays/myled/dtbo
-ls /proc/device-tree/my_led                        # 立即出现
-sudo rmdir /sys/kernel/config/device-tree/overlays/myled   # 卸载，节点立即消失
+# 板上实测（2026-12-05）
+$ sudo mkdir -p /sys/kernel/config/device-tree/overlays/lab
+mkdir: cannot create directory '/sys/kernel/config/device-tree': Operation not permitted
 ```
 
-> 三种方式对应三种"验证成本"：configfs 秒级、uEnv 一次重启、换主 dtb 有变砖风险。写 overlay 时先用 configfs 调通语法，定稿后再进 uEnv。
+`CONFIG_OF_OVERLAY=y`、`CONFIG_CONFIGFS_FS=y` 都开了也没用——**4.19 的 `drivers/of/` 里根本没有 `configfs.c`**（云上源码实测：`obj-$(CONFIG_OF_OVERLAY) += overlay.o`，没有 configfs 目标）。这个 `/sys/kernel/config/device-tree/overlays/` 接口是 **v4.20 才加的**，所以本板只能走第 2 种。
+
+> 代价要说清楚：**每改一次 overlay 都要重启一次**（约 30 秒）。所以流程是"云上/WSL 编 → scp 到 `/boot/dtb/overlay/` → 改 uEnv 一行 → reboot → 验证"。改坏了就删掉那一行再重启，不要动主 dtb。
+
+**U-Boot 侧到底发生了什么（解析 `dtoverlay=` 这行）**
+
+真正把 overlay 叠上去的不是内核，是 **U-Boot**：
+
+```text
+U-Boot 读 /boot/boot.scr（由 boot.cmd 编出来，FAT/ext4 都能读）
+  → 脚本 source 了 /boot/uEnv/uEnv.txt（软链到 uEnvLubanCat2N-V3.txt），逐行解析成环境变量
+  → 把 dtb 装入内存（fdt addr），再 fdt resize 腾出追加空间
+  → 对每个 dtoverlay=/dtb/overlay/x.dtbo：load 进内存 → fdt apply 合并
+  → booti 启动内核，按 arm64 约定 x0 = 合并后 dtb 的物理地址
+```
+
+三条由此推出来的硬规则：
+
+| 规则 | 原因 |
+|---|---|
+| 路径写 `/dtb/overlay/x.dtbo`，**不带 `/boot`** | uEnv 里的路径相对 **`/boot` 分区的根**，不是系统根 `/`。写成 `dtoverlay=/boot/dtb/overlay/x.dtbo` 会被拼成 `/boot/boot/dtb/...`，找不到文件 |
+| `.dtbo` 必须在 `/boot` 下，不能只放 `/tmp` | U-Boot 跑在 Linux 之前，只认它能读的那个分区；`/tmp` 是 tmpfs，那时根本不存在 |
+| `target = <&label>` 要求主 dtb 带 `__symbols__` | 这张符号表就是给 `fdt apply` 用的；没有它在 U-Boot 阶段解析不出 label |
+
+**多个 `dtoverlay=` 的语义**（板上现在同时开了两个，必须知道顺序规则）
+
+- 一行一个，**按文件里出现的先后顺序依次 `fdt apply`**，后应用的覆盖先应用的（同名属性后者赢）；
+- 后面的 overlay **可以引用前面 overlay 新建的 label**——`fdt apply` 会把新节点的 phandle 写回符号表，所以实验 2 的 `lab_hello` 与实验 3 的 `lab_i2c3` 能并存；
+- 反过来不行：前一个引用后一个才出现的 label，加载时报 `Failed to find symbol`；
+- 数量没有明确硬上限，但每次 apply 都吃 FDT 空间，`fdt resize` 给的余量不够时 apply 会失败——堆到十几个 dtbo 就该怀疑是空间问题。
+
+**调语法不重启：`fdtoverlay` 离线合并验证**
+
+`fdtoverlay`（`device-tree-compiler` 包自带）在**主机上**把 dtbo 合进 dtb，再用 `dtc` 反编译看结果——不碰板子、不重启，是"每改一次 30 秒重启"的克星：
+
+```bash
+# 0. 先自检工具在不在（不在说明 dtc 包太老，装新版 device-tree-compiler）
+command -v fdtoverlay dtc
+
+# 1. 从板上拉一份 base dtb 留底（只需一次）
+scp cat@192.168.1.8:/boot/dtb/rk3568-lubancat-2n-v3.dtb .
+
+# 2. 合并：任何 target/label 解析不了，这一步就直接报错
+fdtoverlay -i rk3568-lubancat-2n-v3.dtb -o /tmp/merged.dtb lab_hello.dtbo lab_i2c3.dtbo
+# 多个 dtbo 按顺序连写在后面，语义与 uEnv 里多行 dtoverlay 完全一致
+
+# 3. 看合并结果（只看自己那一段）
+dtc -I dtb -O dts /tmp/merged.dtb 2>/dev/null | sed -n '/lab_hello/,/};/p'
+dtc -I dtb -O dts /tmp/merged.dtb 2>/dev/null | grep -A3 'i2c@fe5c0000' | head -8
+```
+
+报什么就知道错在哪：
+
+| `fdtoverlay` 报错 | 含义 |
+|---|---|
+| `Failed to find symbol xxx` | `target = <&xxx>` 的 label 在 base dtb 里不存在或拼错（**别等上板才发现**） |
+| `ERROR: ... expects a /plugin/` | dtbo 不是 `/plugin/` 编的（源文件漏 `/plugin/;`，或编时漏 `-@`） |
+| `FDT_ERR_NOSPACE` / `Couldn't apply tree` | base dtb 预留空间不够，用 `-p 4096` 加余量再试（不同 dtc 版本参数略有差异，`fdtoverlay -h` 确认） |
+
+> 分工一句话：**`fdtoverlay` 管"语法与合并对不对"，uEnv 管"开机真的生效"**。前者秒级、可反复；后者一轮一次重启，只在语法确认无误后做一次。
 
 **本板可用的 overlay 清单**（`kernel/arch/arm64/boot/dts/rockchip/overlay/`，注意前缀是 `rk356x-`，官方文档里简写成 `lubancat-*`）：
 
@@ -2053,7 +2138,7 @@ static int my_led_probe(struct platform_device *pdev)
 
 > `devm_*` 系列会自动释放，`probe` 失败或 `remove` 时不用手写 `free`；但 `of_find_node_by_*` 拿到的节点**不归 devm 管**，必须 `of_node_put()`，否则节点引用计数泄漏。
 
-##### 2.2.11 十二个高频错误（自查表）
+##### 2.2.11 十五个高频错误（自查表）
 
 | 现象 | 最可能的原因 |
 |---|---|
@@ -2061,24 +2146,437 @@ static int my_led_probe(struct platform_device *pdev)
 | 驱动 `insmod` 成功但 `probe` 不执行 | `compatible` 拼写不一致；或节点 `status = "disabled"`；或根本没创建 platform_device（见下条） |
 | `/sys/bus/platform/devices/` 里没有该设备 | dtb 里节点不存在 / `status` 不是 okay / `compatible` 缺失 |
 | 地址读写全 0 或一读就死机 | `#address-cells`/`#size-cells` 与父节点不一致，`reg` 被切错 |
-| overlay 加了 `dtoverlay=` 仍无效 | 行首有 `#`；路径写成 `/overlay/xxx.dtbo`；`.dtbo` 没在 overlay 的 `Makefile` 里登记，压根没编出来 |
-| configfs 加载报 `Invalid argument` | dtbo 不是 `/plugin/` 编出来的；或 `target` 引用的 label 在当前 dtb 里不存在 |
-| `dtc` 警告 `reg_format` / `unit_address_vs_reg` | 单元地址与 `reg` 首地址不一致；虽然能编过，但说明节点写错了 |
+| overlay 加了 `dtoverlay=` 仍无效 | 行首有 `#`；路径漏了 `/dtb` 前缀（必须是 `/dtb/overlay/xxx.dtbo`，**不带 `/boot`**）；`.dtbo` 没在 overlay 的 `Makefile` 里登记，压根没编出来 |
+| configfs 加载报 `Invalid argument`（**只和 ≥v4.20 的内核有关；本板没这个接口，直接看下一行**） | dtbo 不是 `/plugin/` 编出来的；或 `target` 引用的 label 在当前 dtb 里不存在 |
+| `dtc` 警告 `reg_format`：`invalid length (16 bytes) (#address-cells == 2, #size-cells == 1)` | **根节点没写 `#address-cells`/`#size-cells`**，dtc 退回规范默认 `<2 1>`，于是 4 个数的 `reg` 被判成"应为 12 字节"。补上 `<2 2>` 即消失（实验 0 亲手撞过一次） |
+| `dtc` **完全没输出**、`exit=1` | 把 `dtb` 当 `dts` 喂进去了：`dtc -I dts merge.dtb`（应为 `-I dtb -O dts`）。真正的报错 `FATAL ERROR: Unable to parse input tree` 在 **stderr**，被 `2>/dev/null` 吞掉，于是屏幕上什么都不剩。调试时先别重定向 |
+| `mkdir: cannot create directory '/sys/kernel/config/device-tree': Operation not permitted`（加了 `sudo` 也一样） | **4.19 内核没有 configfs overlay 接口**：`drivers/of/` 里只有 `overlay.o`，没有 `configfs.c`（v4.20 才加入）。`CONFIG_OF_OVERLAY=y` 只代表内核能"应用"overlay，不代表有这个运行时入口 | 改用 uEnv：dtbo 放 `/boot/dtb/overlay/` → `uEnv.txt` 加 `dtoverlay=` → `reboot`（每轮一次重启） |
+| `dtc` 警告 `unit_address_vs_reg` | 节点名 `@` 后的单元地址与 `reg` 首地址不一致；能编过，但说明节点写错了 |
 | 反编译看到 `<0x01>` 一堆数字 | 正常，phandle；不是"树坏了" |
 | 属性名写成 `#address_cells` | dtc 不报错、内核不认，纯下划线属性名几乎都是错的 |
 | 用 `fdtput` 直接改板上 dtb | 破坏 FDT 校验/结构，可能不开机；改 dtb 必须"改 dts 重编" |
 | `/proc/device-tree` 里目录名 `soc` 找不到 | 本板没有 soc 包装层，控制器直接挂根下 |
 | 改完 `/boot` 没备份 | `/boot` 只有 124M，坏了没处回滚。动手前 `sudo cp /boot/rk-kernel.dtb{,.bak}`、`sudo cp /boot/uEnv/uEnvLubanCat2N-V3.txt{,.bak}` |
 
-##### 2.2.12 本步骤验收（全过才进 2.3）
+##### 2.2.12 动手实验手册（六个递进实验 0–5，从零到 overlay 生效）
+
+> 本节只给"跑对"的命令与判据；**操作层面的踩坑**（configfs 在本板根本不存在、uEnv 的 `tee`/`sed` 高危操作、`/proc/device-tree` 三次误读、`dtc` 的静默坑、改坏 uEnv 怎么救）见纪实文档**第十六章**。
+
+**安全边界（先记住这四条）**
+
+1. **只玩 overlay，绝不碰主 dtb**：`/boot/dtb/rk3568-lubancat-2n-v3.dtb` 一个字都不改。只往 `/boot/dtb/overlay/` 放 `.dtbo`，再在 uEnv 里加/注释一行 `dtoverlay=`。overlay 出错最多"没生效"；主 dtb 不动就不会"不开机"。
+2. 每个实验前 `sudo dmesg -C`，实验后 `dmesg | tail -20` 看有没有 `of_overlay` 相关报错。
+3. 所有产物先放板上 `/tmp`（tmpfs，重启自动清），但 **`.dtbo` 最终必须进 `/boot/dtb/overlay/`**——U-Boot 阶段还没有 Linux 的 `/tmp`，读不到。
+4. 改 uEnv 之前先 `cp /boot/uEnv/uEnvLubanCat2N-V3.txt{,.bak}`，并确认 `/boot` 还有空间（只剩 76M；单个 dtbo 只有几 KB，不是瓶颈）。
+
+**实验 0：云上沙盘——亲眼看见"合并"（10 分钟，零风险）**
+
+不需要板子，只用 dtc 验证四条规则（同路径合并、同名属性覆盖、新建子节点、label 写错报错）。
+
+```bash
+mkdir -p ~/lab && cd ~/lab
+cat > merge.dts <<'EOF'
+/dts-v1/;
+/ {
+	#address-cells = <2>;          /* 不写这两行的话，dtc 会退回规范默认 <2 1> */
+	#size-cells = <2>;             /* 于是 4 个数的 reg 被判成 16 字节 ≠ (2+1)*4，报 reg_format 警告 */
+	model = "A";
+	uart2: serial@fe660000 { status = "disabled"; reg = <0x0 0xfe660000 0x0 0x100>; };
+};
+&uart2 { status = "okay"; };
+/ { my_led { compatible = "lubancat,my-gpio-led"; }; };
+EOF
+
+dtc -I dts -O dtb -o merge.dtb merge.dts
+dtc -I dtb -O dts merge.dtb 2>/dev/null      # 把警告吞掉，只看结果
+```
+
+> **这一步本身就带一课**：省略根节点的 `#address-cells`/`#size-cells` 时，dtc 不会报错，而是用 **Devicetree 规范的默认值 `<2 1>`**，然后对 `reg` 报一串 `Warning (reg_format): property has invalid length (16 bytes) (#address-cells == 2, #size-cells == 1)`。这条警告正是"父节点的 cells 决定 reg 怎么切"的现场证明——用 `<2 2>` 重编，警告立刻消失。
+
+验收：反编译结果里**只有一个 `/`**，`serial@fe660000` 的 `status` 是 `okay`，`my_led` 存在。再故意写错 `&nosuchlabel { }`，确认 dtc 直接报 `Label or path ... not found`。
+
+**实验 1：设备树考古——把板上真实硬件问清楚（20 分钟，只读）**
+
+```bash
+cat /proc/device-tree/model
+ls /proc/device-tree | wc -l                      # 子节点数量
+fdtget -l /boot/rk-kernel.dtb / | grep -cE 'i2c@|spi@|serial@'
+fdtget /boot/rk-kernel.dtb /i2c@fe5c0000 status   # i2c3
+fdtget /boot/rk-kernel.dtb /i2c@fe5e0000 status   # i2c5
+hexdump -C /proc/device-tree/serial@fe660000/reg
+```
+
+验收：能填出这张表（`okay` / `disabled` / 不存在 三种答案）。
+
+| 外设 | 节点路径 | status |
+|---|---|---|
+| uart2（调试串口） | `/serial@fe660000` | ? |
+| i2c3（40pin） | `/i2c@fe5c0000` | ? |
+| i2c5（40pin） | `/i2c@fe5e0000` | ? |
+
+**实验 2：第一个 overlay——新建一个节点（30 分钟）**
+
+先确认两件事，它们决定后面用哪套写法：
+
+```bash
+# ① 确认 uEnv 与 /boot 空间（本板只能走 uEnv；configfs 在 4.19 不可用，见 2.2.9）
+ls -l /boot/rk-kernel.dtb /boot/uEnv/uEnv.txt
+grep -vE '^[[:space:]]*#' /boot/uEnv/uEnvLubanCat2N-V3.txt | grep dtoverlay || echo "当前没有启用任何 overlay"
+df -h /boot
+
+# ② 主 dtb 里有没有 __symbols__（决定能否用 target = <&label>）
+fdtget -l /boot/rk-kernel.dtb / | grep __symbols__ && echo 有符号表 || echo 没有符号表
+```
+
+- **有 `__symbols__`** → overlay 里可以用 `target = <&i2c3>;`（推荐；但注意：overlay 用 `-@` 编译时 label 打错**不会**变成编译错误，而是留到加载时报 `Failed to find symbol`，见 2.2.5 第 (4) 条的例外）
+- **没有** → 只能 `target-path = "/i2c@fe5c0000";`（写错是静默失败）
+
+> **本板实测结论（2026-12-05）**：`grep -c '__symbols__' board.dts` → **1**，即 `rk3568-lubancat-2n-v3.dtb` **带符号表**（厂商是用 `-@` 编的）。所以**本书所有 overlay 一律用 `target = <&label>`**，路径写法只在 label 不存在时当兜底。
+> 同一棵树上拿到的两个关键值：`i2c@fe5c0000` 的 `status = "disabled"`（phandle `0x1fc`），`i2c@fe5e0000` 的 `status = "okay"` 且 `clock-frequency = <0x186a0>`（=100 kHz）。
+
+新建节点的 overlay（`lab_hello.dts`，无 `#include`，可以直接用 dtc）：
+
+```dts
+/dts-v1/;
+/plugin/;
+
+/ {
+	fragment@0 {
+		target-path = "/";
+		__overlay__ {
+			lab_hello {
+				compatible = "lubancat,lab-hello";
+				greeting = "hello,dts";
+				magic-number = <0x1234>;
+				status = "okay";
+			};
+		};
+	};
+};
+```
+
+编译（注意 **`-@`**，overlay 必须带，否则没有 `__fixups__`）：
+
+```bash
+# 云上
+dtc -@ -I dts -O dtb -o lab_hello.dtbo lab_hello.dts
+```
+
+上板加载（**本板没有 configfs 接口，只能"放 dtbo + 改 uEnv + 重启"**）：
+
+```bash
+# 板上
+sudo cp /boot/uEnv/uEnvLubanCat2N-V3.txt{,.bak}          # 先备份，出错好回滚
+sudo mkdir -p /boot/dtb/overlay
+sudo cp /tmp/lab_hello.dtbo /boot/dtb/overlay/
+echo 'dtoverlay=/dtb/overlay/lab_hello.dtbo' | sudo tee -a /boot/uEnv/uEnvLubanCat2N-V3.txt
+sudo reboot
+
+# 重启后验证
+ls /proc/device-tree/lab_hello                       # 应出现
+cat /proc/device-tree/lab_hello/greeting; echo       # hello,dts
+hexdump -C /proc/device-tree/lab_hello/magic-number  # 00 00 12 34（大端）
+dmesg | grep -iE 'overlay|fdt' | tail -5
+```
+
+撤销（每次改 overlay 都要重启一轮，约 30 秒）：
+
+```bash
+sudo sed -i 's|^dtoverlay=/dtb/overlay/lab_hello.dtbo|#&|' /boot/uEnv/uEnvLubanCat2N-V3.txt
+sudo reboot
+# 重启后：ls /proc/device-tree/lab_hello   → No such file or directory
+```
+
+验收：重启后 `/proc/device-tree/lab_hello` 存在；注释掉那行再重启后消失。**如果重启后连不上板子**，接串口进系统改回 `.bak`，或把 dtbo 删掉。
+
+> **实测通过（2026-12-05，走 uEnv 路线）**：
+> ```console
+> $ ls /proc/device-tree/lab_hello
+> compatible  greeting  magic-number  name  status     ← 列的是属性名，不是文件
+> $ cat /proc/device-tree/lab_hello/greeting; echo
+> hello,dts
+> $ hexdump -C /proc/device-tree/lab_hello/magic-number
+> 00000000  00 00 12 34                                       |...4|
+> ```
+> 三条经验：① `ls` 设备树节点列的是**属性名**（第一次很容易误以为"没查到"）；② 字符串属性**不带换行**，`cat` 后面要跟 `echo`；③ `0x1234` 在 dtb 里是**大端** `00 00 12 34`，用 `hexdump -C` 才看得对。
+
+**实验 3：改 `status`——把 i2c3 打开（30 分钟）**
+
+```dts
+/dts-v1/;
+/plugin/;
+
+&i2c3 {
+	status = "okay";
+};
+```
+
+> 若实验 2 查出主 dtb **没有 `__symbols__`**，这一句会加载失败，改成路径写法：
+>
+> ```dts
+> /dts-v1/;
+> /plugin/;
+> / {
+> 	fragment@0 {
+> 		target-path = "/i2c@fe5c0000";
+> 		__overlay__ { status = "okay"; };
+> 	};
+> };
+> ```
+
+加载后观察（同样是"改 uEnv + 重启"）：
+
+```bash
+# 板上
+sudo cp /tmp/lab_i2c3.dtbo /boot/dtb/overlay/
+echo 'dtoverlay=/dtb/overlay/lab_i2c3.dtbo' | sudo tee -a /boot/uEnv/uEnvLubanCat2N-V3.txt
+sudo reboot
+
+# 重启后
+cat /proc/device-tree/i2c@fe5c0000/status      # okay
+ls /dev/i2c-*                                  # 多出 i2c-3 说明驱动 probe 成功
+sudo modprobe i2c-dev 2>/dev/null; ls /dev/i2c-*   # 若没有 i2c-3，多半是这个模块没加载
+
+# 撤销
+sudo sed -i 's|^dtoverlay=/dtb/overlay/lab_i2c3.dtbo|#&|' /boot/uEnv/uEnvLubanCat2N-V3.txt
+sudo reboot
+cat /proc/device-tree/i2c@fe5c0000/status      # 变回 disabled
+```
+
+> ⚠️ 打开 i2c3 会让 i2c 驱动 `probe` 并应用 `pinctrl-0 = <&i2c3m0_xfer>`，**那组引脚会被切到 I2C 功能**。40pin 上这些脚默认空闲，风险很低；但如果这些脚正被别的外设用，那个外设会先失效——卸载 overlay 或重启即恢复。
+
+验收：`status` 能在 `disabled` ↔ `okay` 之间来回切，且 `/dev/i2c-3` 随之出现/消失。这是"**设备树决定设备存在性，而不是驱动决定**"最直观的一次演示。
+
+> **实测通过（2026-12-05）**：
+> ```console
+> $ cat /proc/device-tree/i2c@fe5c0000/status; echo
+> okay
+> $ ls /dev/i2c-*
+> /dev/i2c-0  /dev/i2c-1  /dev/i2c-3  /dev/i2c-6      ← i2c-3 出现了
+> $ ls /proc/device-tree/lab_hello                     ← 两个 overlay 并存，互不影响
+> compatible  greeting  magic-number  name  status
+> ```
+> 板端实测 IP 为 `192.168.1.8`（Windows 侧 `192.168.1.10`），板子 4 核 / 1963 MB / 根分区 47%。
+
+**实验 4：带 GPIO / pinctrl 的节点（40 分钟，需要 cpp）**
+
+一旦 overlay 里要写 `GPIO_ACTIVE_HIGH`、`RK_PA1` 这类宏，就必须先过 cpp（dtc 不做预处理）：
+
+```dts
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/pinctrl/rockchip.h>
+
+/ {
+	fragment@0 {
+		target-path = "/";
+		__overlay__ {
+			lab_gpio {
+				compatible = "lubancat,lab-gpio";
+				led-gpios = <&gpio1 1 GPIO_ACTIVE_HIGH>;   /* GPIO1_A1 */
+				pinctrl-names = "default";
+				pinctrl-0 = <&lab_gpio_pin>;
+				status = "okay";
+			};
+		};
+	};
+
+	fragment@1 {
+		target = <&pinctrl>;
+		__overlay__ {
+			lab_gpio_pins {
+				lab_gpio_pin: lab-gpio-pin {
+					rockchip,pins = <1 RK_PA1 RK_FUNC_GPIO &pcfg_pull_none>;
+				};
+			};
+		};
+	};
+};
+```
+
+> `&pcfg_pull_none`、`&gpio1`、`&pinctrl` 这些 label 在 overlay 源文件里**没有定义**——靠 `-@` 编成 `__fixups__`，加载时用主 dtb 的 `__symbols__` 解析。
+
+```bash
+cpp -nostdinc -I kernel/scripts/dtc/include-prefixes -undef -D__DTS__ \
+    -x assembler-with-cpp -o /tmp/lab_gpio.pre.dts lab_gpio.dts
+dtc -@ -I dts -O dtb -o lab_gpio.dtbo /tmp/lab_gpio.pre.dts
+```
+
+验收：`hexdump -C /proc/device-tree/lab_gpio/led-gpios` 是 3 个数（phandle + 1 + 1）。
+
+> 注意：**没有驱动时 `pinctrl-0` 不会真正生效**——pinctrl 是在驱动 `probe` 时（或 `devm_pinctrl_get`）才被应用的。所以这一步只能验证"描述写对了"，引脚复用要到实验 5 才真正发生。
+
+**实验 5：写一个 platform 驱动和它配对（1–2 小时，接上步骤 2.3）**
+
+驱动骨架（`labdrv.c`）：
+
+```c
+#include <linux/module.h>
+#include <linux/platform_device.h>
+#include <linux/of.h>
+
+static int lab_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	const char *s;
+	u32 magic;
+
+	if (!of_property_read_string(dev->of_node, "greeting", &s))
+		dev_info(dev, "greeting = %s\n", s);
+	if (!of_property_read_u32(dev->of_node, "magic-number", &magic))
+		dev_info(dev, "magic = 0x%x\n", magic);
+
+	dev_info(dev, "probe ok, node = %pOF\n", dev->of_node);
+	return 0;
+}
+
+static int lab_remove(struct platform_device *pdev)
+{
+	dev_info(&pdev->dev, "removed\n");
+	return 0;
+}
+
+static const struct of_device_id lab_of_match[] = {
+	{ .compatible = "lubancat,lab-hello" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, lab_of_match);
+
+static struct platform_driver lab_driver = {
+	.probe  = lab_probe,
+	.remove = lab_remove,
+	.driver = {
+		.name = "lab-hello",
+		.of_match_table = lab_of_match,
+	},
+};
+module_platform_driver(lab_driver);
+
+MODULE_LICENSE("GPL");
+```
+
+> 两个版本差异藏在这里，别自作聪明改掉：4.19 的 `platform_driver.remove` 返回 **`int`**（6.11 之后才改成 `void`），写成 `void lab_remove(...)` 会报 `initialization of 'int (*)(struct platform_device *)' from incompatible pointer type`；`dev_info` 里的 **`%pOF`** 是打印设备树节点**完整路径**的专用格式符，这里应输出 `/lab_hello`（`np->name` 只给节点名，排查时不够用）。
+
+**目录与 Makefile**（云上 `my_drivers/04_labdrv/`，或 WSL `~/lubancat/labdrv/`）
+
+```makefile
+obj-m += labdrv.o
+KDIR ?= $(HOME)/lubancat/kernel
+ARCH ?= arm64
+CROSS_COMPILE ?= aarch64-linux-gnu-
+
+all:
+	$(MAKE) -C $(KDIR) ARCH=$(ARCH) CROSS_COMPILE=$(CROSS_COMPILE) M=$(CURDIR) modules
+clean:
+	$(MAKE) -C $(KDIR) ARCH=$(ARCH) CROSS_COMPILE=$(CROSS_COMPILE) M=$(CURDIR) clean
+```
+
+> ⚠️ 两条命令前的缩进必须是**真 TAB**，不是空格，否则报 `missing separator`。从网页复制最常踩这个，`sed -i 's/^    /\t/' Makefile` 可救。云上容器里 `KDIR` 要改成 `/work/lubancat-driver/kernel`。
+
+**编译与上板（三步）**
+
+```bash
+# ① 编（WSL 或云上容器）
+make
+modinfo labdrv.ko | grep vermagic        # 必须是 4.19.232 SMP mod_unload aarch64
+
+# ② 推到板子
+scp labdrv.ko cat@192.168.1.8:/tmp/
+
+# ③ 板上加载
+sudo dmesg -C
+sudo insmod /tmp/labdrv.ko
+dmesg | tail -4
+```
+
+**期望 `dmesg`（三行，前缀是"驱动名 设备名"）**
+
+```text
+lab-hello lab_hello: greeting = hello,dts
+lab-hello lab_hello: magic = 0x1234
+lab-hello lab_hello: probe ok, node = /lab_hello
+```
+
+再确认"内核建了 device、驱动也挂上了"，然后卸载：
+
+```bash
+ls /sys/bus/platform/devices/ | grep lab_hello     # 应出现 lab_hello
+ls -l /sys/bus/platform/devices/lab_hello/driver   # 软链指向 lab-hello
+sudo rmmod labdrv
+dmesg | tail -1                                    # lab-hello lab_hello: removed
+```
+
+**负向实验：亲手造出"probe 不来"的三种原因**（各改一处 + 一次重启）
+
+| # | 改动 | 预期现象 | 原因 |
+|---|---|---|---|
+| ① | 驱动里 `compatible` 改成 `"lubancat,lab-hell"`（少个 o）重编 | `dmesg` 只剩 `taints kernel`，**无任何 probe 输出** | 字符串匹配，一个字符都不行 |
+| ② | overlay 里加 `status = "disabled";` 重启 | 同上，且 `/sys/bus/platform/devices/lab_hello` 消失 | `disabled` 不创建 platform_device |
+| ③ | 注释 uEnv 那行 `dtoverlay=` 重启 | 同上，`/proc/device-tree/lab_hello` 也不存在 | 驱动在、设备不在 → 不 probe |
+
+> 三种现象**看起来完全一样**（都是安静地不 probe），这就是设备树最难查的地方：内核不报错。判据只能逐层倒退——**树里有节点但没有 platform_device → `status` 的问题；连节点都没有 → overlay 没生效；两者都有但驱动不 probe → `compatible` 的问题**。
+>
+> 做完记得全部还原（源码改回、`status` 改回 `okay`、uEnv 行取消注释）再重启一次。
+
+**这一步是整章的分水岭**：到这里"设备树描述 → `platform_device` → 驱动 `probe`"这条链已经完整走通一遍。从 2.3 起，同一套骨架开始真正做事——取 GPIO、注册中断、暴露字符设备，而不只是打印。
+
+**通关后可做（可选）：写进 uEnv，让 overlay 每次开机生效**
+
+```bash
+sudo cp /boot/uEnv/uEnvLubanCat2N-V3.txt{,.bak}
+sudo cp /tmp/lab_hello.dtbo /boot/dtb/overlay/
+echo 'dtoverlay=/dtb/overlay/lab_hello.dtbo' | sudo tee -a /boot/uEnv/uEnvLubanCat2N-V3.txt
+sudo reboot
+# 重启后
+ls /proc/device-tree/lab_hello && df -h /boot
+```
+
+> 出问题怎么回滚：串口或 SSH 进系统，`sudo cp /boot/uEnv/uEnvLubanCat2N-V3.txt.bak /boot/uEnv/uEnvLubanCat2N-V3.txt` 再重启；如果进不去系统，接串口在 U-Boot 阶段改。
+
+**全部做完怎么收干净（多 overlay 会被反复应用）**
+
+`/boot/dtb/overlay/` 里的 `.dtbo` 和 uEnv 里的 `dtoverlay=` 行是**每次开机都重新应用**的：只删 dtbo 不注释 uEnv，就会出现"那一行指向不存在的文件"；只注释 uEnv 不删 dtbo，磁盘上会越堆越多。所以收摊必须两件事一起做，**且先注释、后删文件**：
+
+```bash
+# ① 先注释所有 lab 用的 dtoverlay 行（别把厂商原有的也注释掉）
+sudo sed -i 's|^dtoverlay=/dtb/overlay/lab_|#&|' /boot/uEnv/uEnvLubanCat2N-V3.txt
+grep -vE '^[[:space:]]*#' /boot/uEnv/uEnvLubanCat2N-V3.txt | grep dtoverlay || echo "已无启用项"
+
+# ② 再删自己放的 dtbo
+sudo rm -f /boot/dtb/overlay/lab_*.dtbo
+sudo reboot
+
+# ③ 重启后三样都应为空/复原
+ls /proc/device-tree/lab_hello 2>&1 | head -1     # No such file or directory
+ls /dev/i2c-*                                     # 回到 /dev/i2c-0 /dev/i2c-1 /dev/i2c-6
+df -h /boot                                       # 空间仍应宽松（单个 dtbo 只有几 KB）
+```
+
+> 顺序反了会怎样：uEnv 那行还在、文件已删，U-Boot 在 `fdt apply` 阶段找不到文件，轻则报错跳过，重则卡在启动阶段——**这正是"先注释、后删文件"的原因**。
+
+**失败对照表（实验 2–5 通用）**
+
+| 现象 | 原因 |
+|---|---|
+| 重启后节点不出现，`dmesg` 里 `Failed to find symbol` | dtbo 编译时漏了 `-@`（没生成 `__fixups__`）；或 `target = <&label>` 的 label 不在主 dtb 的 `__symbols__` 里 |
+| 重启后节点不出现，但 `dmesg` 干净 | uEnv 那行被注释/写错（必须是 `/dtb/overlay/xxx.dtbo`，**不带 `/boot`**）；dtbo 没真放进 `/boot/dtb/overlay/`；`/boot` 是另一份（`ls -l /boot/rk-kernel.dtb` 复查） |
+| 节点出现了但内容不对 | `target-path` 写错层级（本板没有 `/soc` 层）；fragment 里漏了 `__overlay__` |
+| 驱动 `insmod` 成功但 `probe` 不跑 | `compatible` 差一个字符 / 节点 `status` 不是 okay / 节点不存在（三者之一，现象完全一样） |
+| `of_property_read_u32` 返回负值 | 属性名拼错，或属性在别的节点上（`dev->of_node` 不是你以为的那个） |
+| 注释 uEnv 行重启后节点还在 | 注释命令没匹配上（`grep dtoverlay` 复查）；或这个节点来自主 dtb，不是 overlay |
+
+##### 2.2.13 本步骤验收（全过才进 2.3）
 
 - [ ] 能说出 `reg = <0x0 0xfe660000 0x0 0x100>` 四个数各是什么，依据是哪个属性
 - [ ] 能解释 V3 的 dts 为什么只有几十行
 - [ ] 能从 `/proc/device-tree` 找到 uart2 的 `reg` 与 `interrupts`，并 `hexdump` 出来
-- [ ] 能反编译板上的 dtb 并确认 40pin I2C3 当前 `status`：`fdtget /boot/rk-kernel.dtb /i2c@fe5c0000 status` → 预期 `disabled`；对照 `fdtget /boot/rk-kernel.dtb /i2c@fe5e0000 status` → 预期 `okay`（i2c3 节点在 `rk3568.dtsi:2944`，默认 disabled；i2c5 被 v2 板级 dts 打开了）
+- [ ] 能反编译板上的 dtb 并确认 40pin I2C3 当前 `status`：`fdtget /boot/rk-kernel.dtb /i2c@fe5c0000 status` → 预期 `disabled`；对照 `fdtget /boot/rk-kernel.dtb /i2c@fe5e0000 status` → 预期 `okay`（i2c3 节点在 `rk3568.dtsi:2944`，默认 disabled；i2c5 被 v2 板级 dts 打开了）。⚠️ 若 `lab_i2c3` 的 `dtoverlay=` 行还开着，这里必然读到 `okay`——先按 2.2.12"收摊"注释掉那行再验，否则会误判成"改 dts 没生效"
 - [ ] 手写一个 overlay（**新建**一个节点 + 把某个 `disabled` 控制器改 `okay`），编出 dtbo
-- [ ] 用 configfs 加载/卸载该 dtbo，`/proc/device-tree/` 里看得到、删得掉
-- [ ] 定稿后写进 `uEnvLubanCat2N-V3.txt`，重启后仍生效
+- [ ] 把该 dtbo 放进 `/boot/dtb/overlay/`、uEnv 加一行 `dtoverlay=` 后重启，`/proc/device-tree/` 里看得到；注释该行再重启，节点消失（本板无 configfs 接口，见 2.2.9）
+- [ ] 能解释为什么写 `/dtb/overlay/x.dtbo` 而不是 `/boot/dtb/overlay/x.dtbo`（uEnv 路径相对 `/boot` 分区根，见 2.2.9"U-Boot 侧"）
+- [ ] 会用 `fdtoverlay` 在主机上离线合并并反编译检查，不必每改一次都重启
 - [ ] 能列出 overlay 出错时的三种"静默失败"（label 不存在、`status` 没写、`Makefile` 没登记）
 
 #### 步骤 2.3 platform 驱动（4 天）
@@ -2143,7 +2641,7 @@ static int my_led_probe(struct platform_device *pdev)
 **实验对象：你手上的 SSD1306 OLED**（I2C 版 4 根线，VCC/GND 接 3.3V 与 GND，SCL/SDA 接 40pin 的 I2C）
 
 1. 先确认总线是否已开：`ls /dev/i2c-*`；没有就开 overlay（`rk356x-lubancat-i2c3-m0` 或 `rk356x-lubancat-i2c5-m0`），或确认主 dts 里该总线 `status = "okay"`。
-2. `i2cdetect -y 3` 扫到 `3c`（或 `3d`）说明接线与供电正确。
+2. `i2cdetect -y 3` 扫到 `3c`（或 `3d`）说明接线与供电正确（`i2cdetect` 属 `i2c-tools` 包，Debian 10 默认没装，装法见 2.2.8"顺带装 i2c-tools"）。
 3. 先跑内核现成驱动（`CONFIG_AUXDISPLAY` + `CONFIG_SSD1306`）：加载后出现 `/dev/ssd1306-0`，`echo` 字符即可看到屏幕变化 —— 这是"站在子系统肩膀上"的体验。
 4. 再自己写：字符设备 + `i2c_transfer()`，发初始化序列 + 按页写 GDDRAM，实现"写满一屏"。
 
@@ -2497,29 +2995,7 @@ $ sudo ls /boot/dtb/overlay/
 （无回显 —— 可能是空目录，也可能路径不存在，待用 ls -la 区分）
 ```
 
-2026-11-15：内核编完 + 第一个字符设备 `mychar` 上板实测：
-
-```text
-$ modinfo helloworld.ko | grep vermagic
-vermagic:       4.19.232 SMP mod_unload aarch64      # 无 preempt → 板端 CONFIG_PREEMPT_NONE
-
-$ sudo insmod mychar.ko
-[ 1572.538162] mychar: major=236 minor=0 ready
-$ ls -l /dev/mychar
-crw------- 1 root root 236, 0 Nov 15 21:41 /dev/mychar    # udev 自动建节点
-
-$ echo "hello lubancat" | sudo tee /dev/mychar
-[ 1634.672691] mychar: open
-hello lubancat
-[ 1634.672855] mychar: write 15 bytes
-[ 1634.672898] mychar: release
-
-$ sudo cat /dev/mychar
-hello lubancat
-
-$ sudo rmmod mychar
-[ 1686.123522] mychar: exit
-```
+2026-11-15：`mychar` 上板实测的原始输出（`vermagic: 4.19.232 SMP mod_unload aarch64`、`major=236`、udev 自动建节点、写 15 字节读回一致、`rmmod` 干净退出）见**纪实文档第十章第 2 节**，此处不再重复。
 
 ### 11.2 决策记录（为什么这么定）
 
@@ -2535,7 +3011,7 @@ $ sudo rmmod mychar
 | 8 | 内核编译放进 **Docker `ubuntu:20.04`**（gcc 9.4），不在宿主机直接编 | 宿主机交叉 gcc ≥12 会把 4.19 的合法链表写法报 `-Wdangling-pointer`，且内核"警告即错误"；gcc 9 无此分析，环境也可复现 |
 | 9 | 容器用 **`-dit` 常驻 + `docker exec`**，不用 `-it --rm` | `-it` 一断线容器就退，`--rm` 还会连编译产物一起删 |
 | 10 | 内核只编一次，日常只 `make`（模块）和 `make dtbs` | 外部模块 `obj-m` 不触发内核重编，改 dts 只需编 dtb |
-| 11 | overlay 调语法一律先用 **configfs** 加载，定稿后才写进 `uEnv.txt` | configfs 秒级生效、秒级卸载、不用重启；写 uEnv 要重启，且改错可能影响启动 |
+| 11 | ~~overlay 调语法一律先用 configfs 加载~~ **（2026-12-05 废除）**：改为 **`fdtoverlay` 离线验证 → uEnv 上板** | 原方案在本板不可执行：4.19 的 `drivers/of/` 只有 `overlay.o`，没有 `configfs.c`（v4.20 才有）。`fdtoverlay` 在主机上合并 + `dtc` 反编译，同样不用重启就能看结果 |
 | 12 | 文档与命令里的 overlay/dtb 一律写**全前缀**（`rk356x-lubancat-*`、`rk3568-lubancat-2n-*`） | 官方文档简写成 `lubancat-i2c3-m0-overlay`，`ls overlay/` 里根本找不到；已按仓库真实文件名核对过 |
 
 ### 11.3 待办清单（按优先级，未完成）
@@ -2550,7 +3026,9 @@ $ sudo rmmod mychar
 - [x] **`hello.ko` 在板上 `insmod` 成功**（2026-11-15，`dmesg` 输出 `Hello World Module Init`；阶段 0 毕业）
 - [x] **字符设备 `/dev/mychar` 跑通**（2026-11-15）：`major=236`，udev 自动建节点，写 15 字节读出一致，`rmmod` 干净退出
 - [x] **阶段 1.3 并发实验完成**（2026-11-22）：`race_demo` 四计数器对比，plain 712–778 波动、atomic/mutex/spin 恒 1000；去锁后 mutex 690–732，恢复后回 1000（三段闭环）
-- [ ] **手写第一个 overlay 并加载**（阶段 2.2.12 验收）：改 `status` + 新建节点 → configfs 加载 → `/proc/device-tree/` 可见 → 再写进 uEnv
+- [x] **WSL2 本地编译环境打通**（2026-12-05）：Ubuntu 20.04（gcc 9.4）+ `gcc-aarch64-linux-gnu`；`git archive` 取干净源码 241 MB；`modules_prepare` 后 `kernelrelease=4.19.232`；自编 `hello.ko` 上板 `insmod/rmmod` 正常。发行版已迁到 `D:\wsl\ubuntu-20.04`（vhdx 1.27 G）
+- [x] **第一个 overlay 上板生效**（2026-12-05，实验 2）：`lab_hello.dtbo` 走 uEnv → 重启 → `/proc/device-tree/lab_hello` 可见，`greeting`/`magic-number` 读回一致。**configfs 路线证实不可用**（4.19 无 `drivers/of/configfs.c`），全流程改为 uEnv
+- [x] **改 status 的 overlay**（2026-12-05，实验 3）：`i2c3` 从 `disabled` 改为 `okay`，重启后 `status` 读到 `okay`、`/dev/i2c-3` 出现，且与 `lab_hello` 两个 overlay 并存
 - [ ] 板端 `dtc -I dtb -O dts /boot/dtb/rk3568-lubancat-2n-v3.dtb` 反编译一次，确认 40pin I2C3 的 `status`
 - [ ] SSD1306 接线 + `i2cdetect -y 3` 扫到 `3c`
 
@@ -2565,12 +3043,15 @@ $ sudo rmmod mychar
 | 2026-11-15 夜 | **阶段 1.2 完成**：`/dev/mychar` 字符设备跑通（`major=236`、udev 自动建节点、写读一致、`rmmod` 无 oops）；踩坑：源码未保存导致 `.ko` 缺 `MODULE_LICENSE` |
 | 2026-11-22 下午 | **阶段 1.3 完成**：`02_race` 四计数器实验。有锁时 atomic/mutex/spin 恒 1000、plain 712–778；注释 mutex 后其掉到 690–732（与 plain 同分布）；恢复后回到 1000。踩坑：设备名 `race_dev` 与模块名 `race_demo` 混淆、`pr_info` 写死名字、重编后 `/dev` 节点权限重置需 sudo、忘加 sudo 导致 EACCES |
 | 2026-11-26 | **阶段 1.4 完成**：`sys_led` 定时器驱动（`tick`/`period` 两个回读属性 + ioctl 设周期 + `ledctl` 用户态）。200 ms 三秒 **+15 精确**、1000 ms 十秒 +10；漏 `del_timer_sync` 的实验导致 **panic**（SSH 断、只能断电），确认崩溃类实验必须接串口。踩坑：局部变量遮蔽全局、`ioctl` 只读未写 `period_ms`、旧 `.ko` 复跑（靠 `ready v2` 标记证伪）。同时**补写阶段 2.2 设备树全章**、`race_test.sh` 逐行注解，并核实 overlay 真实文件名为 `rk356x-` 前缀 |
+| 2026-12-05 | **WSL2 本地链路打通**：装 Ubuntu 20.04（gcc 9.4）→ 发行版迁 `D:\wsl\ubuntu-20.04`（vhdx 1.27 G）→ 云上 `git archive` 出 241 MB 干净源码 → `lubancat2_defconfig` + `modules_prepare` → `kernelrelease=4.19.232` → 自编 `hello.ko` 上板 `insmod/rmmod` 正常。踩坑：`wsl --install` 的用户名/密码提示要人工输入（**密码不回显**）、首次启动继承 Windows 的 `/mnt/c/...` 当前目录、`wsl` 是 Windows 命令不能在 Linux 里跑 |
+| 2026-12-05 | 同步补写纪实文档**第十五章**（WSL 从零到第一个 `.ko`：两个脚本、7 个 WSL 坑、17 条报错对照）与**第 10 节**（VS Code Remote-WSL 看内核代码） |
+| 2026-12-05 | **大纲全篇审计与纠错**：清掉 6 处 configfs 残留（安全边界、实验 5 验收、失败对照表、2.2.13 验收、决策 11、11.5 入口）；补 U-Boot 侧 `fdt apply` 机制与多 overlay 顺序语义、`fdtoverlay` 离线验证、实验 5 的 Makefile/上板/三种负向实验、`i2c-tools` 装法、多 overlay 收尾；旧 IP `192.168.1.18` 改 `192.168.1.8` |
 
 ### 11.5 下次继续的三个入口
 
 1. **阶段 2.2 动手**：`dtc -I dtb -O dts` 反编译板上的 dtb，确认 40pin I2C3 的 `status`（步骤 2.2.8）；
-2. **写第一个 overlay**：改一个 `status` + 新建一个节点，用 configfs 加载、卸载（2.2.9 / 2.2.12）；
-3. **进 2.3**：把同一个节点写成 platform 驱动，`compatible` 对上后在 `probe` 里 `dev_info` 打印出来。
+2. **写 overlay 并上板**：新建节点 + 改一个 `status`，走 `/boot/dtb/overlay/` + uEnv + 重启（机制见 2.2.9，步骤见 2.2.12 实验 2–3）；调语法阶段用 `fdtoverlay` 离线验证，不必每轮都重启；
+3. **进 2.3**：写 platform 驱动认领该节点，`compatible` 对上后在 `probe` 里 `dev_info` 打印 `greeting`/`magic-number`（实验 5 已备好代码、Makefile 与三种负向实验）；
 
 ### 11.6 尚缺的信息
 
@@ -2757,7 +3238,7 @@ docker rm -f kbuild && docker image prune -f
 ```bash
 # 板子上
 ls /boot/config-*                                   # 通常有 config-4.19.232
-scp cat@192.168.1.18:/boot/config-4.19.232 /root/   # 在云上执行
+scp cat@192.168.1.8:/boot/config-4.19.232 /root/   # 在云上执行
 
 # 云上
 diff <(sort /root/config-4.19.232) <(sort /root/usercode/lubancat-driver/kernel/.config) | head -30
