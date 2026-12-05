@@ -1397,13 +1397,31 @@ sha256sum hello.ko                                  # 记下，板上核对
 
 ⚠️ C/C++ 扩展装在 Windows 侧**对 WSL 文件不生效**——Remote 场景下扩展必须装在远端，和第十三章第 6 节云主机那条一模一样。
 
+**怎么确认装对了**（踩过，按按钮文字判断最快）：
+
+| 扩展面板里的按钮 | 含义 | 该做什么 |
+|---|---|---|
+| **Install in WSL: Ubuntu-20.04** | 还没装到 WSL | 点它 |
+| `Install`（没有 WSL 字样） | 只会装到 Windows 侧 | 别点，改点上面那个 |
+| `Disable` + 上面另有一行 "Install in WSL" | 已经装到 Windows 侧了 | **必须再点一次 "Install in WSL"** |
+| `Disable`，且分组在 "WSL: Ubuntu-20.04" 下 | ✅ 已装到 WSL | 不用动了 |
+
+命令行验证（比看按钮可靠）：
+
+```bash
+code --list-extensions | grep -i cpp     # 必须出现 ms-vscode.cpptools
+```
+
+> **装之前搜不到 `C/C++: Select IntelliSense Configuration` 是正常现象**：这个命令由扩展注册，扩展不在当前窗口就没有。2026-12-05 实际卡在这里——命令面板搜不到，误以为是 VS Code 版本问题，其实是扩展只装在 Windows 侧。装好后 `Developer: Reload Window` 一次即可。
+
 #### 10.2 三种打开方式
 
 ```bash
 # ① 最常用：WSL 终端里
 cd ~/lubancat && code .
-code ~/lubancat/kernel          # 也行
 ```
+
+> ⚠️ **必须开 `~/lubancat`，不能开 `~/lubancat/kernel`**：`c_cpp_properties.json` 里的路径是 `${workspaceFolder}/kernel/include`，工作区一旦定在 `kernel/` 里，它就变成 `kernel/kernel/include`，全部失效，F12 直接不动。
 
 ② VS Code 左下角的绿色 `><` → "Connect to WSL" → Open Folder
 ③ `Ctrl+Shift+P` → `WSL: Connect to WSL`
@@ -1441,7 +1459,11 @@ VS Code 里 `File → Add Folder to Workspace` 把两个都加进去，`Save Wor
 
 那份 `c_cpp_properties.json` 的 `includePath` 前缀是 `${workspaceFolder}/kernel/...`，只要 WSL 里保持"`kernel/` 与 `my_drivers/` 同级"，**原样可用**。三个关键项别漏：`arch/arm64/include`、`defines: __KERNEL__`、`forcedInclude: autoconf.h`（`kernel/include/generated/autoconf.h` 存在的前提是编过一次内核）。
 
+> **只有一份 configuration 时，不需要执行 `C/C++: Select IntelliSense Configuration`**。那个命令是用来在多份配置间切换的；只写了一份，扩展默认就用它。2026-12-05 实测：装好扩展 + 建好这份文件 + `Reload Window`，F12 直接可用，全程没点过那个命令。
+
 #### 10.6 必调的两个性能项
+
+> 这两项是"开着 VS Code 不误报"的最低要求；**WSL 的内存/CPU 上限、以及怎么不让它把 Windows 拖卡，见 10.10**。
 
 **（1）inotify 上限**——最容易踩的一个。内核树约 **9.7 万**文件，WSL 默认 watch 数不够（常见 8192/65536），VS Code 会弹：
 
@@ -1463,12 +1485,29 @@ sudo sysctl --system
 
 #### 10.7 一份可直接用的 `.vscode/settings.json`
 
+放在**工作区根**（`~/lubancat/.vscode/settings.json`）。这是**唯一一份**：10.10 讲的资源策略已经合并进来，不要再另存一份。
+
 ```json
 {
   "files.eol": "\n",
   "files.trimTrailingWhitespace": true,
   "files.insertFinalNewline": true,
+
+  "C_Cpp.intelliSenseEngine": "Tag Parser",
+  "C_Cpp.intelliSenseCacheSize": 0,
+  "C_Cpp.errorSquiggles": "disabled",
+  "C_Cpp.hover": "disabled",
+
+  "files.watcherExclude": {
+    "**/kernel/**": true,
+    "**/kernel-src.tgz": true,
+    "**/*.o": true,
+    "**/*.cmd": true,
+    "**/.tmp_versions": true,
+    "**/.git/objects/**": true
+  },
   "search.exclude": {
+    "**/Documentation": true,
     "**/*.o": true,
     "**/*.ko": true,
     "**/*.cmd": true,
@@ -1477,18 +1516,16 @@ sudo sysctl --system
     "**/.tmp_versions": true,
     "**/modules.order": true,
     "**/Module.symvers": true,
-    "**/Documentation": true,
+    "**/*.dtb": true,
+    "**/*.dtbo": true,
+    "**/kernel-src.tgz": true,
     "**/.git": true
   },
-  "files.watcherExclude": {
-    "**/*.o": true,
-    "**/*.cmd": true,
-    "**/.tmp_versions": true,
-    "**/.git/objects/**": true
-  },
-  "C_Cpp.errorSquiggles": "disabled"
+  "editor.largeFileOptimizations": true
 }
 ```
+
+两个 `C_Cpp` 开头的键是**为省内存**特意加的，理由见 **10.10 第 ② 条**：`Tag Parser` 不建持久索引，`intelliSenseCacheSize: 0` 关掉 `.vscode/ipch` 缓存。代价是 F12 精度下降，换来的是 Windows 侧不被索引吃掉内存。
 
 #### 10.8 F12 跳转的现实预期
 
@@ -1497,13 +1534,25 @@ sudo sysctl --system
 | 方案 | 效果 | 代价 |
 |---|---|---|
 | `c_cpp_properties.json`（10.5） | 头文件、结构体、宏都能跳 | 少数重载函数跳不准 |
-| `universal-ctags` | 最省内存，按符号跳 | 不解析宏内部 |
-| `bear -- make` 生成 compile_commands | 最准 | 要先全量编一遍，慢 |
+| `universal-ctags` | 最省内存，按符号跳 | 不解析宏内部；要生成一个巨型 `tags` 文件 |
+| `bear -- make` + clangd | 最准，能全局搜符号 | 要先全量编一遍；clangd 常驻 1–2 GB |
 
-```bash
-sudo apt install universal-ctags
-cd ~/lubancat/kernel && ctags -R --languages=C,Asm --exclude=Documentation .
-```
+**默认只走第一条**（`c_cpp_properties.json` + Tag Parser），后两条是"以后确实需要更强跳转时"的升级路线，代价与 10.10 的取舍表一致——**现在不建任何索引**。
+
+**验收（2026-12-05 实测通过）**：
+
+打开 `kernel/fs/char_dev.c`，`Ctrl`+点击 `cdev_init` → 跳到 `kernel/include/linux/cdev.h`；`#include <linux/module.h>` 无红色波浪线。**出现这个结果就说明 Tag Parser 在正常工作，不必再去折腾索引。**
+
+⚠️ 配套 `settings.json`（10.7）里关掉了 `C_Cpp.hover` 与 `C_Cpp.autocomplete`：悬停不显示函数签名、输入时不弹补全。**这是为省内存故意关的，不是坏了**；想临时看签名就 `F12` 跳过去。
+
+> 真需要 ctags 时（例如在 4 核小机器上只想按符号跳）：
+>
+> ```bash
+> sudo apt install universal-ctags
+> cd ~/lubancat/kernel && ctags -R --languages=C,Asm --exclude=Documentation .
+> ```
+>
+> 代价：生成几百万行的 `tags`；还要在 `settings.json` 里补 `"files.watcherExclude": {"**/tags": true}`，否则每次重建 tags 都会触发一轮全树重扫。
 
 #### 10.9 和"云上 Remote-SSH"的关系
 
@@ -1518,6 +1567,92 @@ cd ~/lubancat/kernel && ctags -R --languages=C,Asm --exclude=Documentation .
 | 产物到板子 | 板子自己来拉 | WSL 主动推（6.6 节） |
 
 > 一句话：**看代码用 Remote-WSL 最舒服，编译产物要上板时 WSL 直接 `scp` 推，云主机只在"人不在家 / 板子不在同一局域网"时才必需。**
+
+#### 10.10 资源分配：别让 WSL 把 Windows 拖卡
+
+**本机事实（2026-12-05 实测）**：
+
+| 项 | 值 |
+|---|---|
+| CPU | Intel Core Ultra 5 125H，**18 逻辑核**（4P+8E+2LPE） |
+| 内存 | **16 GB**（由 `Commit Limit` 19.16 GB ≈ 16 GB + 3 GB 页面文件推算；WMI 被拒时这是可行的旁路） |
+| 磁盘 | C: 300 G 剩 **146 G**；D: 623.6 G 剩 **613 G**（vhdx 已搬 D 盘） |
+| WSL | 3.0.5.0，**`.wslconfig` 不存在 = 全默认** |
+| 当时占用 | `Code.exe` 合计 447 MB；`VmmemWSL` 会随编译和使用一直涨 |
+
+默认配置的问题很具体：**WSL 能用多少就用多少，且用完不还**——`VmmemWSL` 涨到 6–8 GB 后即使闲置也不撒手，Windows 侧只剩 5 GB 以下可用，VS Code、浏览器一起就卡。所以这台机器必须显式限死。
+
+**① `.wslconfig`（`C:\Users\lilianglong\.wslconfig`）**
+
+```ini
+[wsl2]
+memory=6GB
+processors=8
+swap=4GB
+
+[experimental]
+autoMemoryReclaim=gradual
+sparseVhd=true
+```
+
+按物理内存选：
+
+| 物理内存 | `memory=` | `processors=` |
+|---|---|---|
+| 16 GB（本机） | **6GB** | 8 |
+| 32 GB | 10GB | 8 |
+| 64 GB | 12GB | 10 |
+
+三项原则：
+
+- **`processors` 别给满 18**，留 10 个给 Windows。编模块是几秒的事，8 核足够；编内核时用 `-j6` 而不是 `-j18`。
+- **`memory` 不超过物理内存的 60%**，Windows 侧还要跑 VS Code、浏览器、杀软。
+- **`autoMemoryReclaim=gradual` 是关键**：WSL 闲置后主动把缓存还给 Windows，否则 `VmmemWSL` 只涨不降。
+- 不同小版本认的段不一样：若 `wsl --version` 较新而这两行不生效，把它们从 `[experimental]` 挪到 `[wsl2]` 段。
+
+改完**必须** `wsl --shutdown`（VS Code 的 WSL 连接会断开，重新打开即可）。
+
+**② VS Code：三个"符号源"一个都不开**
+
+“不要把过程符号加进 VS Code”落地就是这三样，全部放弃：
+
+| 符号来源 | 产物 | 策略 |
+|---|---|---|
+| C/C++ 的 IntelliSense 浏览库 + 预编译缓存 | `.vscode/ipch/`（能长到几 GB，持续重写磁盘） | 改 **Tag Parser** + `intelliSenseCacheSize: 0` |
+| clangd 的后台索引 | 常驻内存 1–2 GB | **不装 clangd**（理由见 10.8） |
+| ctags 的 `tags` 文件 | 一个巨型索引文件 | **不跑 `ctags -R`** |
+
+`~/lubancat/.vscode/settings.json` 的**完整内容见 10.7**（本节结论已合并进那一份，不再另存）。四条解释：
+
+1. **`"C_Cpp.intelliSenseEngine": "Tag Parser"`** —— cpptools 的旧“模糊”引擎，**不建持久索引、不吃内存**，F12 与跳头文件仍可用，精度不如完整 IntelliSense。这是"要流畅"必须付的代价。
+2. **`"C_Cpp.intelliSenseCacheSize": 0`** —— 关掉 `.vscode/ipch`，这就是最典型的"过程符号"。顺手清掉已有的：`rm -rf ~/lubancat/.vscode/ipch`。
+3. **`files.watcherExclude` 排除整个 `kernel/`** —— 内核树只读不改，没必要监听 9.6 万个文件；这条对流畅度提升最明显（省掉 inotify 与 9P 的 IO）。代价是改内核源码不会自动刷新。
+4. **`search.exclude` 只排产物和 `Documentation/`**，别把整个 `kernel/` 排掉，否则 `Ctrl+Shift+F` 搜不到代码。
+
+**③ 不建索引也能读得舒服**
+
+| 想做什么 | 快捷键 | 说明 |
+|---|---|---|
+| 按文件名跳 | `Ctrl+P` | 最快，日常比符号跳更常用 |
+| 当前文件的符号 | `Ctrl+Shift+O` | Tag Parser 提供，即时、轻量 |
+| 全文搜 | `Ctrl+Shift+F` | VS Code 自带 ripgrep，按需扫、不常驻 |
+| 跳到定义 | `F12` | Tag Parser 版；不准时退化为全文搜函数名 |
+
+**④ Windows 侧两件小事**
+
+- **Defender 排除 `D:\wsl`**：安全中心 → 病毒和威胁防护 → 排除项 → 添加文件夹。vhdx 被实时扫描时，WSL 里每次编译 IO 都多绕一圈。
+- **不用就 `wsl --shutdown`**：关 VS Code 窗口**不会**回收 WSL 内存，`VmmemWSL` 还在。
+
+**⑤ 验收数字**
+
+```bash
+# WSL 里
+free -h            # total ≈ 设的 memory（6GB 时约 5.7Gi）
+nproc              # 应等于 processors（8）
+code --status      # 看扩展宿主/渲染进程内存
+```
+
+Windows 任务管理器：`VmmemWSL` 应在 1–2 GB 上下浮动且闲置会降，`Code.exe` 合计 400–700 MB。超出太多就是 `.wslconfig` 没生效（复查是否忘了 `wsl --shutdown`）。
 
 ---
 
