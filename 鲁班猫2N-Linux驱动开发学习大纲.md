@@ -2169,12 +2169,59 @@ static int my_led_probe(struct platform_device *pdev)
 3. 所有产物先放板上 `/tmp`（tmpfs，重启自动清），但 **`.dtbo` 最终必须进 `/boot/dtb/overlay/`**——U-Boot 阶段还没有 Linux 的 `/tmp`，读不到。
 4. 改 uEnv 之前先 `cp /boot/uEnv/uEnvLubanCat2N-V3.txt{,.bak}`，并确认 `/boot` 还有空间（只剩 76M；单个 dtbo 只有几 KB，不是瓶颈）。
 
+**源文件放哪（先定规矩，否则后面路径全乱）**
+
+overlay 的 `.dts` **只在主机上写**（WSL 或云），板子上没有源码环境。三个位置：
+
+| 位置 | 适合 | 代价 |
+|---|---|---|
+| **`~/lubancat/dts/`**（本手册用这个） | 自己实验的 overlay | 编译要手敲 `-@` / `cpp -I`，用不了 `make dtbs` |
+| `kernel/arch/arm64/boot/dts/rockchip/overlay/` | 要跟内核一起 `make dtbs` 的正式 overlay | 必须登记进该目录 `Makefile` 的 `dtbo-$(CONFIG_CPU_RK3568) +=` 列表，否则不会被编译；还污染只读内核树 |
+| 板上 `/tmp` | 只放 `.dtbo` 产物 | **源码别放**：tmpfs，重启即清 |
+
+先建好，后面所有实验都在这个目录里执行：
+
+```bash
+mkdir -p ~/lubancat/dts/scratch
+cd ~/lubancat/dts
+```
+
+约定：`.dts` 源码留在 `dts/`（可进 Git）；`.dtbo`、反编译出来的 `board.dts` 这类生成物丢 `dts/scratch/`（不进 Git，随时可重建）。
+
+两种编译方式（分清哪个需要 cpp）：
+
+```bash
+# ① 不含 #include：一条命令
+dtc -@ -I dts -O dtb -o lab_hello.dtbo lab_hello.dts
+
+# ② 含 #include <dt-bindings/...>（如 GPIO 宏）：先 cpp 再 dtc
+K=~/lubancat/kernel
+cpp -nostdinc -I $K/scripts/dtc/include-prefixes -undef -D__DTS__ \
+    -x assembler-with-cpp -o /tmp/lab_gpio.pre.dts lab_gpio.dts
+dtc -@ -I dts -O dtb -o lab_gpio.dtbo /tmp/lab_gpio.pre.dts
+```
+
+`dts/` 下放个 Makefile 省得每次敲（只覆盖无宏那一类）：
+
+```makefile
+KERNEL ?= ../kernel
+OBJS   := lab_hello.dtbo lab_i2c3.dtbo
+
+all: $(OBJS)
+%.dtbo: %.dts
+	dtc -@ -I dts -O dtb -o $@ $<
+clean:
+	rm -f $(OBJS)
+```
+
+> `-@` 不能省：它才让 dtc 生成 `__symbols__` / `__fixups__`，overlay 才有办法按 label 定位。
+
 **实验 0：云上沙盘——亲眼看见"合并"（10 分钟，零风险）**
 
 不需要板子，只用 dtc 验证四条规则（同路径合并、同名属性覆盖、新建子节点、label 写错报错）。
 
 ```bash
-mkdir -p ~/lab && cd ~/lab
+cd ~/lubancat/dts          # 目录已在"源文件放哪"里建好
 cat > merge.dts <<'EOF'
 /dts-v1/;
 / {
@@ -2258,7 +2305,7 @@ fdtget -l /boot/rk-kernel.dtb / | grep __symbols__ && echo 有符号表 || echo 
 编译（注意 **`-@`**，overlay 必须带，否则没有 `__fixups__`）：
 
 ```bash
-# 云上
+cd ~/lubancat/dts
 dtc -@ -I dts -O dtb -o lab_hello.dtbo lab_hello.dts
 ```
 
@@ -2323,6 +2370,13 @@ sudo reboot
 > 	};
 > };
 > ```
+
+编译（没有 `#include`，不用 cpp）：
+
+```bash
+cd ~/lubancat/dts
+dtc -@ -I dts -O dtb -o lab_i2c3.dtbo lab_i2c3.dts
+```
 
 加载后观察（同样是"改 uEnv + 重启"）：
 
@@ -2399,14 +2453,16 @@ cat /proc/device-tree/i2c@fe5c0000/status      # 变回 disabled
 > `&pcfg_pull_none`、`&gpio1`、`&pinctrl` 这些 label 在 overlay 源文件里**没有定义**——靠 `-@` 编成 `__fixups__`，加载时用主 dtb 的 `__symbols__` 解析。
 
 ```bash
-cpp -nostdinc -I kernel/scripts/dtc/include-prefixes -undef -D__DTS__ \
+cd ~/lubancat/dts
+K=~/lubancat/kernel
+cpp -nostdinc -I $K/scripts/dtc/include-prefixes -undef -D__DTS__ \
     -x assembler-with-cpp -o /tmp/lab_gpio.pre.dts lab_gpio.dts
 dtc -@ -I dts -O dtb -o lab_gpio.dtbo /tmp/lab_gpio.pre.dts
 ```
 
 验收：`hexdump -C /proc/device-tree/lab_gpio/led-gpios` 是 3 个数（phandle + 1 + 1）。
 
-> 注意：**没有驱动时 `pinctrl-0` 不会真正生效**——pinctrl 是在驱动 `probe` 时（或 `devm_pinctrl_get`）才被应用的。所以这一步只能验证"描述写对了"，引脚复用要到实验 5 才真正发生。
+> 注意：**没有驱动时 `pinctrl-0` 不会真正生效**——pinctrl 是驱动 `probe` 时调用 `devm_pinctrl_get()`（或 `devm_gpiod_get()`）才被应用的。所以这一步只能验证"描述写对了"，**引脚复用要到步骤 2.4 写真正取 GPIO 的驱动时才发生**。实验 5/6 的 `labdrv`/`labdev` 只读属性、不碰 GPIO，不会触发引脚切换。
 
 **实验 5：写一个 platform 驱动和它配对（1–2 小时，接上步骤 2.3）**
 
@@ -2844,13 +2900,76 @@ if (ret)
 
 编 dtbo、放 `/boot/dtb/overlay/`、uEnv 加 `dtoverlay=`、重启的完整流程见 **2.2.12 实验 2**，不重复。
 
+**实测（2026-12-05，一次通过）**
+
+```console
+$ ls /proc/device-tree/ | grep lab-dev
+lab-dev0
+lab-dev1
+
+$ sudo insmod /tmp/labdev.ko
+[  452.010777] labdev lab-dev1: probe ok: node=/lab-dev1 id=0 dev=/dev/labdev0
+[  452.011906] labdev lab-dev0: probe ok: node=/lab-dev0 id=1 dev=/dev/labdev1
+
+$ cat /dev/labdev0
+greeting=hello from node1 magic=0x5678
+$ cat /dev/labdev1
+greeting=hello from node0 magic=0x1234
+
+$ cat /sys/devices/platform/lab-dev0/magic     # 0x1234
+$ cat /sys/devices/platform/lab-dev1/magic     # 0x5678
+
+$ sudo rmmod labdev
+[  541.596508] labdev lab-dev0: removed: id=1
+[  541.596797] labdev lab-dev1: removed: id=0
+```
+
+**注意 `/dev` 编号和节点名是错开的**：`/dev/labdev0` 属于节点 `lab-dev1`，`/dev/labdev1` 属于 `lab-dev0`。这不是数据串了，原因有两条：
+
+1. `id` 来自 `ida_simple_get()`，分配的是**"第几个被 probe"**，不是节点名里的数字；
+2. driver core 遍历 platform 设备、匹配 `compatible` 的顺序**不保证**等于 dts 里的书写顺序；这次 `lab-dev1` 先被 probe，于是拿到 `id=0`。**重启一次顺序可能反过来。**
+
+所以判据要分清：
+
+| 看什么 | 索引依据 | 稳不稳 |
+|---|---|---|
+| `/sys/devices/platform/lab-devN/` | **节点名** | 稳，永远是节点自己的属性 |
+| `/dev/labdevN` | `ida` 分配顺序（probe 顺序） | **不稳**，别在脚本里写死 |
+
+要让 `/dev` 编号稳定，两种正规做法：
+
+```c
+/* ① aliases + of_alias_get_id()：内核惯用法（/dev/ttyS3、/dev/i2c-3 都这么稳住的）
+ *    dts: aliases { lab0 = &lab_dev0; lab1 = &lab_dev1; };
+ */
+lab->id = of_alias_get_id(dev->of_node, "lab");
+if (lab->id < 0)
+	lab->id = ida_simple_get(&labdev_ida, 0, 0, GFP_KERNEL);
+
+/* ② 给节点写 reg，用 reg 当 id
+ *    dts: lab-dev0 { reg = <0>; };
+ */
+if (of_property_read_u32(dev->of_node, "reg", &lab->id))
+	lab->id = ida_simple_get(&labdev_ida, 0, 0, GFP_KERNEL);
+```
+
+> 三个验收点全过即算通过：两个 `/dev/labdevN` 都有内容、两个 `/sys/.../lab-devN/` 各带 `greeting`/`magic`、两个 `magic` 分别是 `0x1234` / `0x5678`（**数据隔离**）。`rmmod` 后两行 `removed: id=` 对应两个实例，`ida` 也被还回去了。
+
 ##### 2.3.7 负向实验（三条，各 5 分钟）
 
 | # | 改法 | 预期现象 | 说明 |
 |---|---|---|---|
-| ① | `probe` 开头加 `return -EPROBE_DEFER;` | `dmesg` 反复出现 defer 提示；`/sys/kernel/debug/devices_deferred` 里能看到 `lab-dev0`；`/dev/labdev0` 不出现 | defer 是"稍后再试"，不是失败；删掉这行重编即恢复 |
-| ② | `probe` 在 `misc_register` 之后加 `return -EINVAL;` | `insmod` 返回错误，`/dev/labdev0` 与 sysfs 属性都不存在，**且没有 id 泄漏**（连续 `insmod` 多次，`dmesg` 里 id 始终从 0 开始） | 验证 devm 自动回收 + `goto` 手动回滚是否写对 |
+| ① | `probe` 开头加 `return -EPROBE_DEFER;` | `insmod` **仍然返回 0**（defer 不是失败），但 `/dev/labdevN` 不建；`dmesg` 反复出现 defer；`/sys/kernel/debug/devices_deferred` 里能看到 `lab-dev0`/`lab-dev1` | defer 是"依赖还没就绪，稍后再试"，不是报错；删掉这行重编即恢复 |
+| ② | `misc_register` 成功后插 `ret = -EINVAL; goto err_misc;` | `insmod` 返回错误；`/dev/labdevN` 与 sysfs 属性都不存在；**连续 `insmod` 多次，id 始终从 0 开始**（没泄漏） | 验证回滚链 `err_misc` → `misc_deregister` → `err_ida` → `ida_simple_remove`。**必须走 `goto`**，对照实验见下方 |
 | ③ | 把 `lab->mdev.name` 写死成 `"labdev0"`，加载两个节点 | 第二个实例 `misc_register` 失败，`dmesg` 报 `-EBUSY` | 名字必须唯一，这就是用 `ida` 的原因 |
+
+> **② 的对照实验（5 分钟，很值得做）**：把上面那行改成裸 `return -EINVAL;`（**不走 `goto`**），其余不变。因为 `devm` 只回收自己管的东西（`devm_kzalloc`、`devm_device_add_group`），而 `misc_register` 和 `ida_simple_get` **不归 devm 管**，于是：
+>
+> - 第一次 `insmod` 失败，但 `/dev/labdev0` **仍然留在 `/dev` 里**；
+> - 再 `insmod` 一次，`ida` 给出 `id=1`，`dmesg` 里 id 一路涨；
+> - 删掉 `/dev/labdev0` 也没用——注册表里还挂着它。
+>
+> 这就是"`goto` 回滚链不是装饰"的实证：**devm 管不到的东西，必须自己还**。改回 `goto` 版本后反复 `insmod`/`rmmod` 五次，id 应始终从 0 开始。
 
 ##### 2.3.8 常见报错对照
 
@@ -3327,6 +3446,9 @@ $ sudo ls /boot/dtb/overlay/
 - [x] **WSL2 本地编译环境打通**（2026-12-05）：Ubuntu 20.04（gcc 9.4）+ `gcc-aarch64-linux-gnu`；`git archive` 取干净源码 241 MB；`modules_prepare` 后 `kernelrelease=4.19.232`；自编 `hello.ko` 上板 `insmod/rmmod` 正常。发行版已迁到 `D:\wsl\ubuntu-20.04`（vhdx 1.27 G）
 - [x] **第一个 overlay 上板生效**（2026-12-05，实验 2）：`lab_hello.dtbo` 走 uEnv → 重启 → `/proc/device-tree/lab_hello` 可见，`greeting`/`magic-number` 读回一致。**configfs 路线证实不可用**（4.19 无 `drivers/of/configfs.c`），全流程改为 uEnv
 - [x] **改 status 的 overlay**（2026-12-05，实验 3）：`i2c3` 从 `disabled` 改为 `okay`，重启后 `status` 读到 `okay`、`/dev/i2c-3` 出现，且与 `lab_hello` 两个 overlay 并存
+- [x] **实验 4 通过**（2026-12-05，全程离线、未重启）：`lab_gpio.dtbo` 经 `cpp` + `dtc -@` 编出；`fdtoverlay` 合并**零报错**（`&gpio1`、`&pinctrl`、`&pcfg_pull_none` 三个 fixup 全部解析）；合并结果 `led-gpios = <0xfb 0x01 0x00>`（3 个 cell）、`pinctrl-0 = <0x322>` 与 `lab-gpio-pin` 的 `phandle = <0x322>` 一致、`rockchip,pins = <1 1 0 0x146>`
+- [x] **实验 5 通过**（2026-12-05）：`labdrv.ko` 上板 `probe` 打印 `greeting = hello,dts` / `magic = 0x1234` / `probe ok, node = /lab_hello`，`rmmod` 打印 `removed`。**阶段 2.2 实验 0–5 全部走通**
+- [x] **实验 6 通过**（2026-12-05，阶段 2.3 收尾）：`labdev` 一份驱动认领两个节点，`lab-dev0`/`lab-dev1` 都 probe 成功，两个 `/dev/labdevN` 与两个 `/sys/devices/platform/lab-devN/` 齐备，`magic` 分别 `0x1234`/`0x5678`（数据隔离）。**实测发现 `/dev` 编号与节点名错位**（`ida` 按 probe 顺序分配，`lab-dev1` 先 probe 拿到 id=0），已在 2.3.6 记录成因与 `of_alias_get_id`/`reg` 两种稳定化写法
 
 ### 11.4 进展日志
 
@@ -3343,6 +3465,8 @@ $ sudo ls /boot/dtb/overlay/
 | 2026-12-05 | 同步补写纪实文档**第十五章**（WSL 从零到第一个 `.ko`：两个脚本、7 个 WSL 坑、17 条报错对照）与**第 10 节**（VS Code Remote-WSL 看内核代码） |
 | 2026-12-05 | **大纲全篇审计与纠错**：清掉 6 处 configfs 残留（安全边界、实验 5 验收、失败对照表、2.2.13 验收、决策 11、11.5 入口）；补 U-Boot 侧 `fdt apply` 机制与多 overlay 顺序语义、`fdtoverlay` 离线验证、实验 5 的 Makefile/上板/三种负向实验、`i2c-tools` 装法、多 overlay 收尾；旧 IP `192.168.1.18` 改 `192.168.1.8` |
 | 2026-12-05 | **大纲进度同步 + 2.3 展开**：11.3 按实验 2/3 结果重排，11.5 三个入口改为 2.3 → 40pin 接线 → 备份校验，11.6 更正云主机内存为 2 GiB；2.3 由 5 条要点扩为完整章节（`labdev` 完整代码、`devm` 错误路径、sysfs 规约、双节点多实例、三条负向实验、验收清单） |
+| 2026-12-05 晚 | **阶段 2.2 收官**：实验 4 `lab_gpio` 用 `fdtoverlay` 离线合并一次通过（三个 fixup 全解析，`led-gpios` 3 cell、`pinctrl-0` 与 `lab-gpio-pin` phandle 互指），**没有为此重启一次**；实验 5 `labdrv` 上板 `probe` 打印 `greeting`/`magic`/`probe ok, node = /lab_hello`，`rmmod` 干净。踩坑：`lab_gpio.dts` 未创建时 `cpp` 报"文件不存在 + `-x` 无效"两条互相牵连的信息；`$K` 变量在新终端里为空导致 `-I` 指错 |
+| 2026-12-05 深夜 | **阶段 2.3 实验 6 完成**：`labdev`（misc 设备 + 两个 sysfs 属性 + `devm_*` + `ida`）一次编译通过，`lab-dev0`/`lab-dev1` 双节点同时 probe，`/dev/labdevN` 与 `/sys/devices/platform/lab-devN/` 都在，两个 `magic` 各是 `0x1234`/`0x5678`。**发现并记录 `/dev` 编号与节点名错位**：`ida_simple_get` 分配的是 probe 顺序，与 dts 书写顺序无关（本次 `lab-dev1` 先 probe → `id=0`），已写进 2.3.6 并给出用 `of_alias_get_id()` 或 `reg` 稳定的做法。操作坑：`/tmp` 是 tmpfs，**先 scp 再重启就白推**——正确顺序是"重启验节点 → 再 scp .ko → insmod" |
 
 ### 11.5 下次继续的三个入口
 
