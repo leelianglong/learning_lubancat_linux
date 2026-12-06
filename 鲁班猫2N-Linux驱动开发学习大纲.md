@@ -1385,8 +1385,35 @@ $ echo $?
 fdtdump x.dtbo | grep -A3 __fixups__     # 看哪些 label 被留到加载时解析
 ```
 
-**(5) phandle —— 编译后只剩数字。**
-`interrupt-parent = <&gic>;` 编成 dtb 后是 `interrupt-parent = <0x01>;`。反编译看到一堆数字是**正常现象**，那是"指向树里另一个节点"的引用编号。dtc 负责分配，overlay 应用时内核靠 `__fixups__` 重定位。
+**(5) phandle —— 指向另一个节点的编号。**
+
+**它是什么**：phandle（pointer handle）是一个 32 位整数，**在整棵树里唯一标识一个节点**。它不是内存地址、也不是指针，只是"节点编号"——内核拿到编号，能在树里查到对应节点。
+
+**dts 里的 label 就是它的别名**：
+
+```dts
+gpio1: gpio@fe740000 { ... };          /* 源码里叫 label */
+
+my_led {
+	led-gpios = <&gpio1 1 GPIO_ACTIVE_HIGH>;   /* 源码里写 &label */
+};
+```
+
+dtc 编译时做两件事：给 `gpio1` 节点补一条 `phandle = <0x0f>`（编号由 dtc 分配、全树唯一），再把 `<&gpio1 ...>` 换成 `<0x0f ...>`。**label 本身在 dtb 里就消失了**——除非编译时带 `-@`，那时它会额外记进 `__symbols__`（label → 路径 的对照表），专门留给 overlay 解析用。
+
+所以反编译看到 `interrupt-parent = <0x01>;` 或一串 `<0x0f>`，都是**正常现象**，不是"树坏了"。
+
+**内核怎么用它**：
+
+| API | 用途 |
+|---|---|
+| `of_parse_phandle(np, "led-gpios", 0)` | 从属性里取出 phandle，转成 `struct device_node *` |
+| `of_find_node_by_phandle(id)` | 直接拿编号查节点 |
+| `devm_gpiod_get()` / `devm_clk_get()` | 内部就是走上面两条 |
+
+**和 overlay 的关系**：这正是 `__fixups__` 存在的原因——dtc 单独编 dtbo 时，`&gpio1` 指向的节点不在本棵树里，编不出 phandle，只能留个"洞"，等 `fdt_overlay_apply()` 用主 dtb 的 `__symbols__` 填上（见 2.2.9 ②③）。
+
+**一个自查**：`fdtdump base.dtb | grep -i phandle` 若出现**同一个编号两次**，说明树被手工改坏了（`fdtput` 直接改 dtb 很容易造成这种后果）。
 
 **(6) 节点名 vs label vs 路径 —— 三个不同的东西。**
 
@@ -1914,6 +1941,19 @@ done
 **本板预期结果**（已从 dtsi/板级 dts 核对）：`i2c@fe5c0000`（i2c3）→ `disabled`；`i2c@fe5e0000`（i2c5）→ `okay`；`serial@fe660000`（uart2，调试串口）→ `okay`。
 
 ##### 2.2.9 overlay：语法、生效、机制
+
+**术语：overlay 在中文语境里怎么叫**
+
+| 说法 | 用在哪 |
+|---|---|
+| **overlay（保留英文）** | 内核社区、代码注释、邮件列表；搜资料也用这个词 |
+| 叠加层 / 覆盖层 | 中文教材与文档里的直译 |
+| 设备树补丁 / dtbo 补丁 | 国内驱动团队口语常用，强调"打补丁"的语义 |
+
+本书约定：正文写 overlay（首次出现标注"叠加层"），但**文件名、命令、日志一律用英文 `overlay` / `dtbo`**——你需要在 `uEnv.txt`、内核源码、Rockchip 文档、GitHub 之间来回搜，中文译名反而搜不到东西。
+
+> 别和另外两个同名概念混淆：Docker 的 `overlayfs`（联合文件系统）、网络的 `overlay network`（VXLAN 之类）。它们共用 overlay 这个词，与设备树无关。
+
 
 **为什么优先用 overlay**：主 dts 改错可能**不开机**（只能接串口救砖）；overlay 出错最多"没生效"，板子照样起来。所以本书所有实验一律走 overlay。
 
