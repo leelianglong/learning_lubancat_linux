@@ -1917,6 +1917,88 @@ done
 
 **为什么优先用 overlay**：主 dts 改错可能**不开机**（只能接串口救砖）；overlay 出错最多"没生效"，板子照样起来。所以本书所有实验一律走 overlay。
 
+**机制：overlay 是"只写差异"的树，靠 libfdt 合进去**
+
+理解了这一步，后面所有报错都能定位到具体阶段。
+
+**① 概念：dtbo 不是一棵树，而是一组补丁**
+
+主 dtb 是完整树；overlay 只描述"相对主树要改什么"，每个 `fragment` 就是一条补丁：
+
+| 写法 | 含义 | 典型用途 |
+|---|---|---|
+| `target = <&i2c5>;` | 按 **label** 定位已有节点 | 改 `status`、往控制器下挂子节点 |
+| `target-path = "/";` | 按**绝对路径**定位 | 在根下新建节点（不依赖主树有符号表） |
+| `__overlay__ { ... }` | 固定名字，里面才是"要合进去的内容" | 新增节点/属性、覆盖属性值 |
+
+所以 overlay 源文件里**看不到完整硬件描述**，只有差异——这也是它安全的原因：合并只在内存里发生，主 dtb 文件一个字节都不改。
+
+**② 编译期：dtc 把跨文件引用变成"待填的洞"**
+
+overlay 里写 `&gpio1`、`&pinctrl`、`&pcfg_pull_none`，这些 label **定义在主 dts 里**，dtc 单独编 dtbo 时拿不到它们的 phandle，于是留下三种"洞"：
+
+| 段 | 内容 | 谁来填 |
+|---|---|---|
+| `__fixups__` | "某处要填 label `gpio1` 的 phandle" | 应用时查主 dtb 的 `__symbols__` |
+| `__local_fixups__` | overlay **内部**节点互引（如 `&lab_gpio_pin`） | 应用时按新分配的 phandle 修正 |
+| `__symbols__`（主 dtb 里） | label → 节点路径 的对照表 | 由主 dtb 编译时的 `-@` 生成 |
+
+**这就是"主 dtb 要有 `__symbols__`"的由来**：没有它，`__fixups__` 里的 label 无法解析，合并直接失败。判据一条命令：
+
+```bash
+fdtget base.dtb /__symbols__ gpio1     # 输出 /gpio@fe740000 才有符号表
+```
+
+所以 4.19 内核构建 dtb 时是否带 `-@`，决定了你能不能写 `target = <&label>`；不带就只能退回 `target-path` + 数值 phandle。
+
+**③ 应用期：`fdt_overlay_apply()` 的五步**
+
+合并发生在 **FDT（扁平设备树）层面**，不是源码层面，所以不需要重新编译主 dts：
+
+1. **校验**：确认 dtbo 带 `/plugin/` 标记、`__fixups__` 格式合法；
+2. **分配 phandle**：给 overlay 新增的节点分配主树里没用过的 phandle 值；
+3. **解析 fixups**：拿 `__symbols__` 把 label 换成真 phandle —— 找不到就是 `FDT_ERR_NOTFOUND`，`fdtoverlay` 报的 `node label 'xxx' not found` 就出自这一步；
+4. **定位并合并**：按 `target`/`target-path` 找到父节点；**同名节点递归合并属性，不存在则新建**；`target` 解析失败就是 `FDT_ERR_NOTFOUND` 的另一种；
+5. **修正局部引用 + 回写**：按新 phandle 修正 `__local_fixups__`，重算结构块大小。
+
+一句话：**overlay 的"生效"不是解释执行，而是一次性把内存里的 FDT 改写掉**。
+
+**④ 生效点：三个时机，本板只有第一个**
+
+| 时机 | 机制 | 本板（4.19.232） |
+|---|---|---|
+| **U-Boot 启动阶段** | 启动脚本读 `/boot/uEnv/uEnv.txt` 的 `dtoverlay=`，对内存里的 dtb 执行 `fdt apply` | ✅ **唯一可用** |
+| 内核启动时 | `CONFIG_OF_OVERLAY` + 镜像内嵌 dtbo（FIT/append） | ⚠️ 需要重做启动镜像 |
+| 运行时 | `configfs`：`/sys/kernel/config/device-tree/overlays/` | ❌ 4.19 的 `drivers/of/` 没有 `configfs.c`（v4.20 才加入） |
+
+所以本板调 overlay 的节奏天然是"改 → 放 `/boot/dtb/overlay/` → 改 uEnv → 重启"。想避开重启，用主机侧 `fdtoverlay` 离线合并验证（2.2.12 实验 0）。
+
+**⑤ 能做什么、不能做什么**
+
+| 能做 | 不能做（或要绕） |
+|---|---|
+| 新增节点、新增属性 | **删除节点**：用 `status = "disabled"` 代替（节点还在，只是不参与 probe） |
+| 覆盖已有属性值（`status`、`phandle` 引用） | **改节点名**：改名等于"新增一个节点"，旧节点仍在 |
+| 给已有节点加子节点 | **改节点路径**：路径由父链决定，overlay 只能往已知父节点下加 |
+| 同名节点递归合并多个属性 | 想"整体替换"某个节点：做不到，只能逐属性覆盖 |
+
+> **递归合并既是能力也是坑**：两个 overlay 都往 `/lab_gpio` 里加属性时，结果会是并集；如果你以为后加载的会覆盖前面整个节点，就会得到意外的属性残留。
+
+**⑥ 为什么 overlay 的错误常常"静默"**
+
+合并发生在 **U-Boot 阶段**，报错只进 U-Boot 串口日志；等内核起来再 `dmesg` 是看不到的。表现出来就是"我明明加了节点，`/proc/device-tree` 里却没有"，而且内核一句抱怨都没有。
+
+三个阶段的错误分别表现为：
+
+| 阶段 | 出错表现 | 排查手段 |
+|---|---|---|
+| 编译期（dtc） | 明确报错，`exit=1` | 看 stderr，别重定向 |
+| 合并期（fdt apply） | **静默**，节点不出现 | 串口看 U-Boot 日志；或主机上 `fdtoverlay` 复现 |
+| 生效期（内核解析） | 节点在，但驱动不 probe | 看 `status`、`compatible`、`/sys/bus/platform/devices/` |
+
+这条表就是"为什么调 overlay 要先离线合并"的答案：**把合并期的静默错误，提前到编译期暴露**。
+
+
 **最小可用的 overlay 模板**（放 `overlay/` 下，并在该目录 `Makefile` 的 `dtbo-$(CONFIG_CPU_RK3568) += \` 列表里登记文件名，否则 `make dtbs` 不会编它）：
 
 ```dts
