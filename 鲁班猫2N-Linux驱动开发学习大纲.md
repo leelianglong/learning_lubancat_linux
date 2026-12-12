@@ -3140,17 +3140,332 @@ if (of_property_read_u32(dev->of_node, "reg", &lab->id))
 
 #### 步骤 2.4 pinctrl 与 GPIO（3 天）
 
-- 引脚复用必须先在 pinctrl 里声明，rockchip 写法：
-  ```dts
-  &pinctrl {
-      my_led_pin: my-led-pin {
-          rockchip,pins = <1 RK_PA1 RK_FUNC_GPIO &pcfg_pull_none>;
-      };
-  };
-  ```
-- 新代码用 `gpiod_*`（`gpiod_get/direction_output/set_value`），`gpio_*`（整数编号）是遗留 API
-- GPIO 编号换算：`bank*32 + group*8 + pin`，`GPIO1_A1` = `1*32 + 0*8 + 1` = **33**
-- 调试：`cat /sys/kernel/debug/gpio`、`cat /sys/kernel/debug/pinctrl/*/pinmux-pins`
+**目标**：让驱动第一次**真的改变引脚电平**。2.3 的 `labdev` 只会打印和注册 `/dev`；本节把设备树里的 `led-gpios` 变成一根会亮灭的针脚，并搞清"复用"和"电平"是两件不同的事。
+
+**与前后步骤的分工**：2.3 解决"驱动怎么活得久、出错怎么查"；2.4 解决"引脚怎么被正确接管"；2.5 在这个基础上加中断（按键）。
+
+##### 2.4.1 本节交付物
+
+| # | 产物 | 判据 |
+|---|---|---|
+| 1 | 一份带 pinctrl 的 overlay | `dtc` 编过；`/proc/device-tree/lab-led/` 里有 `pinctrl-0`、`led-gpios` |
+| 2 | 驱动 `labled.ko` | `probe` 后 `/sys/devices/platform/lab-led/led` 可读写，写 1 灯亮、写 0 灯灭 |
+| 3 | 三条调试命令的输出截图 | `debug/gpio`、`pinmux-pins`、`pinconf-pins` |
+| 4 | 四个负向实验记录 | 见 2.4.8 |
+
+##### 2.4.2 先分清三个子系统（概念不混，报错才好查）
+
+| 子系统 | 管什么 | dts 里体现 | 内核 API |
+|---|---|---|---|
+| **pinctrl** | 引脚**复用**（这根针当 GPIO 还是当 UART_TX）、上下拉、驱动强度 | `pinctrl-names` / `pinctrl-0` / `rockchip,pins` | `pinctrl_select_state()`（多数情况不用手写） |
+| **GPIO** | 方向（输入/输出）、电平（0/1） | `led-gpios = <&gpio1 1 GPIO_ACTIVE_HIGH>` | `gpiod_get_value()` / `gpiod_set_value()` |
+| **GPIO 控制器** | 一组寄存器，把上面两件事落到硬件 | `gpio1: gpio@fe740000` | 驱动不需要直接碰 |
+
+一句话：**pinctrl 决定"这根针是什么功能"，GPIO 决定"这个功能下输出什么电平"**。所以只写 `gpiod_set_value()` 而不配 pinctrl，针脚可能根本不在 GPIO 功能上，写了也白写——这正是本节的坑。
+
+##### 2.4.3 dts：pinctrl 状态怎么写
+
+```dts
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/pinctrl/rockchip.h>
+
+/ {
+	fragment@0 {
+		target-path = "/";
+
+		__overlay__ {
+			lab_led: lab-led {
+				compatible = "lubancat,lab-led";
+				led-gpios = <&gpio1 1 GPIO_ACTIVE_HIGH>;   /* GPIO1_A1 */
+				pinctrl-names = "default";
+				pinctrl-0 = <&lab_led_pin>;
+				status = "okay";
+			};
+		};
+	};
+
+	fragment@1 {
+		target = <&pinctrl>;
+
+		__overlay__ {
+			lab_led_pins: lab-led-pins {
+				lab_led_pin: lab-led-pin {
+					rockchip,pins = <1 RK_PA1 RK_FUNC_GPIO &pcfg_pull_none>;
+				};
+			};
+		};
+	};
+};
+```
+
+**`rockchip,pins` 那四个数是什么**：
+
+| 位置 | 含义 | 本例 |
+|---|---|---|
+| 1 | bank 号（0–4） | `1` = GPIO1 |
+| 2 | 组内引脚号（`RK_PA0`…`RK_PD7`） | `RK_PA1` = A 组第 1 脚 |
+| 3 | 复用功能 | `RK_FUNC_GPIO` = 当普通 GPIO |
+| 4 | 电气属性（上下拉/驱动强度） | `&pcfg_pull_none` = 不上下拉 |
+
+**三个必须注意的点**：
+
+1. **`pinctrl-names = "default"` 不能省**。内核只在状态名匹配时才应用，没有这行，`pinctrl-0` 就是死数据。
+2. **`pinctrl-0` 是 phandle 列表**，可以写多个 pin group：`pinctrl-0 = <&led_pin &btn_pin>;`。
+3. **`target = <&pinctrl>` 依赖主 dtb 的 `__symbols__`**（见 2.2.9 ②）。若主 dtb 没符号表，改成 `target-path = "/pinctrl"`，并把 `&pcfg_pull_none` 换成数值 phandle。
+
+##### 2.4.4 驱动：gpiod 五件套
+
+```c
+// SPDX-License-Identifier: GPL-2.0
+#include <linux/module.h>
+#include <linux/platform_device.h>
+#include <linux/of.h>
+#include <linux/gpio/consumer.h>
+
+struct labled {
+	struct gpio_desc *led;
+};
+
+static ssize_t led_show(struct device *dev, struct device_attribute *attr,
+			char *buf)
+{
+	struct labled *p = dev_get_drvdata(dev);
+
+	return scnprintf(buf, PAGE_SIZE, "%d\n", gpiod_get_value(p->led));
+}
+
+static ssize_t led_store(struct device *dev, struct device_attribute *attr,
+			 const char *buf, size_t count)
+{
+	struct labled *p = dev_get_drvdata(dev);
+	unsigned long v;
+	int ret;
+
+	ret = kstrtoul(buf, 10, &v);
+	if (ret)
+		return ret;
+
+	gpiod_set_value(p->led, v ? 1 : 0);
+	return count;
+}
+static DEVICE_ATTR_RW(led);
+
+static struct attribute *labled_attrs[] = {
+	&dev_attr_led.attr,
+	NULL,
+};
+static const struct attribute_group labled_group = {
+	.attrs = labled_attrs,
+};
+
+static int labled_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct labled *p;
+	int ret;
+
+	p = devm_kzalloc(dev, sizeof(*p), GFP_KERNEL);
+	if (!p)
+		return -ENOMEM;
+
+	/* "led" 对应 dts 里的 led-gpios；GPIOD_OUT_LOW = 设为输出且初始低 */
+	p->led = devm_gpiod_get(dev, "led", GPIOD_OUT_LOW);
+	if (IS_ERR(p->led)) {
+		ret = PTR_ERR(p->led);
+		dev_err(dev, "get led gpio failed: %d\n", ret);
+		return ret;
+	}
+
+	platform_set_drvdata(pdev, p);
+
+	ret = devm_device_add_group(dev, &labled_group);
+	if (ret) {
+		dev_err(dev, "add sysfs group failed: %d\n", ret);
+		return ret;
+	}
+
+	dev_info(dev, "probe ok: gpio%d value=%d\n",
+		 desc_to_gpio(p->led), gpiod_get_value(p->led));
+	return 0;
+}
+
+static int labled_remove(struct platform_device *pdev)
+{
+	struct labled *p = platform_get_drvdata(pdev);
+
+	gpiod_set_value(p->led, 0);      /* 卸载时别把灯留在亮的状态 */
+	dev_info(&pdev->dev, "removed, led off\n");
+	return 0;
+}
+
+static const struct of_device_id labled_of_match[] = {
+	{ .compatible = "lubancat,lab-led" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, labled_of_match);
+
+static struct platform_driver labled_driver = {
+	.probe  = labled_probe,
+	.remove = labled_remove,
+	.driver = {
+		.name           = "labled",
+		.of_match_table = labled_of_match,
+	},
+};
+module_platform_driver(labled_driver);
+
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("platform driver demo: gpio from device tree");
+```
+
+**新旧 API 对照**（内核里老代码还在用右边，别跟着抄）：
+
+| 新（推荐） | 旧（遗留） | 说明 |
+|---|---|---|
+| `devm_gpiod_get(dev, "led", ...)` | `of_get_named_gpio()` + `gpio_request()` | 新 API 直接用 `struct gpio_desc *` |
+| `gpiod_set_value(desc, 1)` | `gpio_set_value(33, 1)` | 旧 API 用全局整数编号，编号一变就崩 |
+| `gpiod_get_value(desc)` | `gpio_get_value(33)` | |
+| `gpiod_direction_output()` | `gpio_direction_output()` | 通常在 get 时用 `GPIOD_OUT_LOW` 一次搞定 |
+
+> **`desc_to_gpio()` 只用于打印**。业务逻辑里别把 `gpio_desc` 转成整数再用旧 API，那就白白放弃了新 API 的类型安全。
+
+##### 2.4.5 pinctrl 到底是谁应用的（关键认知）
+
+你**不需要**在驱动里写 `devm_pinctrl_get()`——**驱动核心在 `probe` 之前就自动绑定了**：
+
+```text
+driver_probe_device()
+  └─ pinctrl_bind_pins(dev)        ← 这一步读 dts 的 pinctrl-names/pinctrl-0
+       └─ 找到 "default" 状态 → pinctrl_select_state()
+            └─ 写 RK 的 PMU/GRF 寄存器，把这根针切成 GPIO 功能 + 设置上下拉
+  └─ really_probe() → 你的 labled_probe()
+```
+
+所以顺序是：**复用先配好 → 你的 `probe` 才被调用**。这也解释了为什么 `pinctrl-names` 写错时，`probe` 里一切正常但针脚没反应。
+
+什么时候才需要手动 `pinctrl`：需要在**运行时切换状态**（如休眠低功耗 `sleep` 状态、不同工作模式的引脚组）时：
+
+```c
+struct pinctrl *pc = devm_pinctrl_get(dev);
+struct pinctrl_state *st = pinctrl_lookup_state(pc, "sleep");
+pinctrl_select_state(pc, st);
+```
+
+##### 2.4.6 GPIO 编号与引脚换算
+
+```
+全局编号 = bank × 32 + group × 8 + pin
+```
+
+| 引脚 | 计算 | 编号 |
+|---|---|---|
+| `GPIO1_A1` | 1×32 + 0×8 + 1 | **33** |
+| `GPIO3_C2` | 3×32 + 2×8 + 2 | 114 |
+| `GPIO0_B0` | 0×32 + 1×8 + 0 | 8 |
+
+**但请尽量别用整数编号**：`gpiod` API 里编号只是调试信息，写死编号的驱动换个板子就废。真正要写编号的场景只有两个——老的 sysfs 接口 `/sys/class/gpio/export`（4.19 还在，已弃用）和示波器/万用表对照丝印。
+
+##### 2.4.7 实验 7：一根 GPIO 点亮 LED（1–2 小时）
+
+**接线**：找一个 40pin 上空闲的 GPIO（示例用 `GPIO1_A1`），串一个 1 kΩ 电阻接 LED 到 GND。**先按 V3 丝印确认这个脚没被板载外设占用**，不确定就先用万用表量一下电平。
+
+**步骤**：
+
+```bash
+# ① 编 overlay（cpp + dtc，见 2.2.12 实验 4）
+# ② 离线验证合并
+fdtoverlay -i base.dtb -o merged.dtb lab_led.dtbo
+# ③ 上板
+scp lab_led.dtbo cat@192.168.1.8:/tmp/
+# 板上：
+sudo cp /boot/uEnv/uEnvLubanCat2N-V3.txt{,.bak.led}
+sudo cp /tmp/lab_led.dtbo /boot/dtb/overlay/
+echo 'dtoverlay=/dtb/overlay/lab_led.dtbo' | sudo tee -a /boot/uEnv/uEnvLubanCat2N-V3.txt
+sudo reboot
+```
+
+重启后：
+
+```bash
+# ④ 节点进树了
+ls /proc/device-tree/lab-led/
+
+# ⑤ 加载驱动
+sudo dmesg -C
+sudo insmod /tmp/labled.ko
+dmesg | tail -3
+# 期望：lab-led lab-led: probe ok: gpio33 value=0
+
+# ⑥ 点灯
+echo 1 | sudo tee /sys/devices/platform/lab-led/led
+echo 0 | sudo tee /sys/devices/platform/lab-led/led
+cat /sys/devices/platform/lab-led/led        # 回读当前电平
+```
+
+**验收动作**：写 1 时 LED 亮、写 0 时灭，`cat` 回读与之一致。
+
+##### 2.4.8 负向实验（四种"引脚不听话"，各 10 分钟）
+
+| # | 改法 | 预期现象 | 根因 |
+|---|---|---|---|
+| ① | dts 里删掉 `pinctrl-names` / `pinctrl-0` | `probe` 成功、`gpiod_set_value` 不报错，但 **LED 毫无反应** | 复用没配，针脚可能还在别的功能上；`pinmux-pins` 显示的不是 gpio |
+| ② | 把 `pinctrl-names` 改成 `"defualt"`（拼错） | 同上，且**没有任何报错** | 状态名不匹配，内核找不到状态就跳过 |
+| ③ | 用一个已被占用的脚（如板载 UART 的 TX） | `probe` 失败，`dmesg` 打印 `get led gpio failed: -16` | `-EBUSY`：GPIO 已被别的驱动 request |
+| ④ | `led-gpios` 改成 `leds-gpios`（属性名错） | `probe` 失败，打印 `get led gpio failed: -2` | `-ENOENT`：找不到属性；`devm_gpiod_get(dev,"led",...)` 只认 `led-gpios` |
+
+> ① 和 ② 是最难查的两类：**驱动不报错、硬件没反应**。判据只有 `debug/pinctrl/*/pinmux-pins` 里那一行的功能名是什么，所以调试顺序永远是"先看复用，再看电平"。
+
+##### 2.4.9 调试三件套
+
+```bash
+# ① 谁占了哪个 GPIO（最常用）
+sudo cat /sys/kernel/debug/gpio
+#   gpio-33  (led                 ) out lo    ← 你的灯
+#   gpio-33  (                    ) in  hi    ← 没被 request 的脚
+
+# ② 引脚复用状态（判断 pinctrl 有没有生效）
+sudo cat /sys/kernel/debug/pinctrl/*/pinmux-pins | grep -i 'gpio1-1'
+#   pin 33 (gpio1-1): UNCLAIMED                        ← 没人用，复用未配
+#   pin 33 (gpio1-1): GPIO 33 lab-led                  ← 已被驱动声明，功能是 gpio
+
+# ③ 电气属性（上下拉、驱动强度）
+sudo cat /sys/kernel/debug/pinctrl/*/pinconf-pins | grep -i 'pin 33'
+```
+
+装了 libgpiod 还可以 `gpioinfo`，输出更友好：
+
+```bash
+sudo apt install gpiod && sudo gpioinfo | grep -A1 33
+```
+
+##### 2.4.10 常见报错对照
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| `get led gpio failed: -2` | dts 里没有 `led-gpios`，或属性名前缀与 `devm_gpiod_get` 的 `"led"` 不匹配 | 属性必须叫 `<name>-gpios` |
+| `get led gpio failed: -16` | 引脚已被其它驱动占用 | `debug/gpio` 看占用者；换脚或禁用冲突外设 |
+| `get led gpio failed: -517` | GPIO 控制器还没 probe 完 | 返回 `-EPROBE_DEFER` 即可，内核会重试 |
+| `probe` 成功但灯不亮 | 复用没配 / 状态名拼错 / 极性反了 | 查 `pinmux-pins`；`GPIO_ACTIVE_HIGH` 改 `_LOW` 试 |
+| 写 1 灯灭、写 0 灯亮 | `GPIO_ACTIVE_LOW` 的语义：`gpiod_set_value(1)` 会拉低 | 这是**正确行为**，不是 bug |
+| `pinmux-pins` 里显示 `UNCLAIMED` | 驱动没 request 这根 GPIO | 检查 `devm_gpiod_get` 是否真的执行到 |
+| `cat /sys/.../led` 报 `Permission denied` | 属性默认 0644，写需要 root | 用 `sudo tee` |
+
+##### 2.4.11 本步骤验收（全过才进 2.5）
+
+- [ ] overlay 里 `pinctrl-names` + `pinctrl-0` 齐全，`/proc/device-tree/lab-led/pinctrl-0` 存在
+- [ ] `insmod` 后 `dmesg` 打印 `probe ok: gpio33 value=0`
+- [ ] `echo 1 > .../led` 灯亮，`echo 0` 灯灭，`cat .../led` 回读一致
+- [ ] `debug/gpio` 里能看到 `gpio-33 (led)` 被占用
+- [ ] `pinmux-pins` 里 `pin 33` 显示为 gpio 功能且被 `lab-led` 声明（不再是 UNCLAIMED）
+- [ ] 四个负向实验都能复现，并能说出各自的判据
+- [ ] 能解释"pinctrl 由 driver core 在 probe 前自动应用"，以及为什么删掉 `pinctrl-names` 不会报错
+
+##### 2.4.12 与下一步的衔接
+
+2.5 把同一根针从**输出**改成**输入 + 中断**：dts 里加 `interrupts`、驱动里 `devm_request_irq`，按键按下时触发。2.4 建立的"先看复用、再看电平"的排查顺序会一直用到阶段 3 的 I2C/SPI。
 
 #### 步骤 2.5 中断（4 天）
 
