@@ -2602,6 +2602,20 @@ cpp -nostdinc -I $K/scripts/dtc/include-prefixes -undef -D__DTS__ \
 dtc -@ -I dts -O dtb -o lab_gpio.dtbo /tmp/lab_gpio.pre.dts
 ```
 
+**本板实测（2026-12-12）**：主 dtb **带符号表**，方案 A 可用，不必退回数值 phandle。
+
+```text
+$ fdtget /boot/dtb/rk3568-lubancat-2n-v3.dtb /__symbols__ pcfg_pull_none
+/pinctrl/pcfg-pull-none
+
+$ ls /proc/device-tree/pinctrl/ | grep pcfg
+pcfg-pull-down  pcfg-pull-none  pcfg-pull-none-smt  pcfg-pull-up ...
+```
+
+判据两条：`fdtget ... /__symbols__ <label>` 能返回路径（不是 `FDT_ERR_NOTFOUND`），且 `/proc/device-tree/pinctrl/` 下能看到 `pcfg-*` 节点。
+
+> `ls /proc/device-tree/pinctrl/` 列出的 `acodec`、`bt1120`、`cam`、`can0`、`emmc`、`eth0`… 是**按外设分组的引脚定义**（每个组下才是 `rockchip,pins`），不是 pcfg 节点；pcfg 在字母序靠后，用 `grep pcfg` 单独看。
+
 验收：`hexdump -C /proc/device-tree/lab_gpio/led-gpios` 是 3 个数（phandle + 1 + 1）。
 
 > 注意：**没有驱动时 `pinctrl-0` 不会真正生效**——pinctrl 是驱动 `probe` 时调用 `devm_pinctrl_get()`（或 `devm_gpiod_get()`）才被应用的。所以这一步只能验证"描述写对了"，**引脚复用要到步骤 2.4 写真正取 GPIO 的驱动时才发生**。实验 5/6 的 `labdrv`/`labdev` 只读属性、不碰 GPIO，不会触发引脚切换。
