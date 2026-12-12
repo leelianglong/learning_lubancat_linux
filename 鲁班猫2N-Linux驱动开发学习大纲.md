@@ -3215,6 +3215,26 @@ if (of_property_read_u32(dev->of_node, "reg", &lab->id))
 };
 ```
 
+**两个最容易放错位置的地方**
+
+| 内容 | 必须放在 | 放错的后果 |
+|---|---|---|
+| `lab_led_pin` 引脚组（`rockchip,pins`） | `&pinctrl { }` 里 | 放根节点下，内核不认，复用不生效 |
+| `lab_led` 设备节点（`compatible`） | **根节点 `/` 下** | 放进 `&pinctrl { }` 里，它变成 pinctrl 的子节点；pinctrl 不是 `simple-bus`，**不会创建 platform_device，`probe` 永远不执行** |
+
+判据：
+
+```bash
+# 设备节点放对了吗：应该在根下，不在 pinctrl 下
+ls /proc/device-tree/ | grep lab_led            # 有 → 对
+ls /proc/device-tree/pinctrl/ | grep lab_led    # 有 → 放错了层
+
+# 有没有真的建出 platform_device
+ls /sys/bus/platform/devices/ | grep lab_led
+```
+
+**还有一行不能漏**：`pinctrl-names = "default";`。只写 `pinctrl-0` 而没有 `pinctrl-names`，内核按名字找不到状态会**直接跳过**，复用不生效，且不报错——症状和"驱动没 probe"很像，很难查（见 2.4.5）。
+
 **`rockchip,pins` 那四个数是什么**：
 
 | 位置 | 含义 | 本例 |
