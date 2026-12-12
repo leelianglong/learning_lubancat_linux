@@ -4645,8 +4645,295 @@ errno: EAGAIN
 
 #### 3.1 input 子系统（3 天）
 
-`input_allocate_device()` → `set_bit(EV_KEY, ...)` → `input_report_key()` → `input_sync()` → `input_register_device()`。
-验收：`evtest /dev/input/eventX` 能打印 `KEY_*` 事件，`libinput debug-events` 也能识别。
+> **实验 10 开始：2026-12-12**（把按键交给 input 子系统，用户态用 `evtest` 就能看到。）
+
+**目标**：2.6 里我们自己实现了"等待队列 + `poll` + 事件序号"，那是**手搓版的事件通知**。本节把同样的按键改用内核的 **input 子系统**——它替你做了 `kfifo` 排队、`poll`、标准事件编码、多进程各自一份队列。做完之后你会看清"框架到底替你做了什么"。
+
+**与 2.6 的关系**：`labkey.c` 的 GPIO、中断、消抖、`/dev/labkey` **全部保留**，再加一个 input 设备。同一个按键、同一份驱动，同时提供两种接口——正好对比。
+
+##### 3.1.1 本节交付物
+
+| # | 产物 | 判据 |
+|---|---|---|
+| 1 | dts 加 `linux,code` | `/proc/device-tree/lab-key/linux,code` 可读 |
+| 2 | 驱动注册 input 设备 | `dmesg` 出现 `input: lab-key as /devices/.../input/inputN` |
+| 3 | `evtest` 能看到事件 | 按下打印 `KEY_ENTER` value 1，松手 value 0 |
+| 4 | 多进程各拿一份 | 两个 `evtest` 同时开，按键时**两个都能看到** |
+
+##### 3.1.2 input 子系统替你做完了什么（对比 2.6）
+
+| 能力 | 2.6 自己实现 | input 子系统 |
+|---|---|---|
+| 事件排队 | ❌ 没有（`event_seq`/`read_seq` 只能"有新事件"，不排队） | ✅ 每个 fd 一个 `kfifo` |
+| 多进程 | ❌ 互相抢（设备级计数器） | ✅ 各拿一份完整事件流 |
+| `poll`/阻塞 | ✅ 手写 `wait_queue` + `poll` | ✅ 框架实现 |
+| 事件编码 | ❌ 自己定格式（`count=N`） | ✅ 标准 `struct input_event`（type/code/value/时间戳） |
+| 设备节点 | 自己 `misc_register` | ✅ `/dev/input/eventN` 自动创建 |
+| 键码语义 | ❌ 无 | ✅ `KEY_ENTER`、`KEY_VOLUMEUP`… 全系统统一 |
+
+一句话：**2.6 是"能跑"，input 是"通用"**。系统里所有键盘、触摸屏、遥控器都走这套，桌面环境（X/Wayland/libinput）只认它。
+
+##### 3.1.3 四个基本概念
+
+| 概念 | 含义 | 例子 |
+|---|---|---|
+| `struct input_dev` | 一个输入设备对象 | 你的按键 |
+| **能力位**（capability） | 这个设备能报哪类事件 | `set_bit(EV_KEY, ...)`、`set_bit(KEY_ENTER, ...)` |
+| **事件** | `(type, code, value)` 三元组 | `(EV_KEY, KEY_ENTER, 1)` = 按下 |
+| **`EV_SYN`** | "这一批事件到此结束"的分隔符 | 每次 `input_report_key()` 后必须 `input_sync()` |
+
+`type` 常见值：`EV_KEY`（按键）、`EV_REL`（相对位移，鼠标）、`EV_ABS`（绝对坐标，触摸屏）、`EV_SYN`（同步）。
+
+**`input_sync()` 为什么不能省**：内核会把你 report 的多个事件攒在同一个包里，只有 `SYN_REPORT` 才让用户态"看到整包"。漏了它，事件会一直压着，`evtest` 什么都不打印。
+
+##### 3.1.4 dts：加一个键码属性
+
+只需要在现有节点里加一行（键码宏来自 `<dt-bindings/input/input.h>`）：
+
+```dts
+#include <dt-bindings/input/input.h>
+
+/ {
+	fragment@0 {
+		target-path = "/";
+		__overlay__ {
+			lab_key: lab-key {
+				compatible = "lubancat,lab-key";
+				key-gpios = <&gpio1 8 GPIO_ACTIVE_LOW>;
+				pinctrl-names = "default";
+				pinctrl-0 = <&lab_key_pin>;
+				linux,code = <KEY_ENTER>;      /* ← 新增：上报哪个键 */
+				status = "okay";
+			};
+		};
+	};
+	...
+};
+```
+
+> 为什么用 `linux,code` 而不是自定义属性名：这是 **gpio-keys** 约定的标准属性，`Documentation/devicetree/bindings/input/gpio-keys.txt` 里写着。跟着约定走，将来把驱动换成内核自带的 `gpio-keys` 也能直接用。
+
+##### 3.1.5 驱动改造：在 `labkey` 上加 input 设备
+
+**① 头文件与结构体**
+
+```c
+#include <linux/input.h>
+
+struct labkey {
+	...
+	struct input_dev *input;     /* 新增 */
+	u32 keycode;                 /* 新增 */
+};
+```
+
+**② probe 里注册 input 设备**（放在 `misc_register` 之后）
+
+```c
+	/* 读键码，缺省用 KEY_ENTER */
+	if (of_property_read_u32(dev->of_node, "linux,code", &k->keycode))
+		k->keycode = KEY_ENTER;
+
+	k->input = devm_input_allocate_device(dev);
+	if (!k->input)
+		return -ENOMEM;
+
+	k->input->name    = "lab-key";
+	k->input->phys    = "labkey/input0";
+	k->input->dev.parent = dev;
+
+	/* 声明能力：能报 EV_KEY，具体键码是 k->keycode */
+	input_set_capability(k->input, EV_KEY, k->keycode);
+
+	ret = input_register_device(k->input);
+	if (ret) {
+		dev_err(dev, "input_register_device failed: %d\n", ret);
+		return ret;
+	}
+```
+
+**③ 中断线程里上报事件**
+
+在 2.6 的 `atomic_inc(&k->event_seq)` 附近，加"按下"和"松开"两次上报：
+
+```c
+	atomic_inc(&k->press_count);
+	dev_info(k->dev, "key pressed, count=%d\n",
+		 atomic_read(&k->press_count));
+
+	/* 按下：报 1 并同步 */
+	input_report_key(k->input, k->keycode, 1);
+	input_sync(k->input);
+
+	/* 2.6 的通知（/dev/labkey 那套，保留） */
+	atomic_inc(&k->event_seq);
+	wake_up_interruptible(&k->wq);
+	kill_fasync(&k->fasync, SIGIO, POLL_IN);
+
+	/* 等稳定松开 */
+	for (i = 0; i < 400; i++) {
+		if (!gpiod_get_value(k->key))
+			stable_release++;
+		else
+			stable_release = 0;
+		if (stable_release * 10 >= LABKEY_RELEASE_MS)
+			break;
+		msleep(10);
+	}
+
+	/* 松开：报 0 并同步 */
+	input_report_key(k->input, k->keycode, 0);
+	input_sync(k->input);
+```
+
+**为什么松开也要报**：input 的事件模型是"状态变化"，按下报 1、松开报 0，用户态才知道按键结束了。只报 1 不报 0，`evtest` 会显示一直按着。
+
+> `devm_input_allocate_device()` 申请的设备，卸载时由 devres 自动 `input_unregister_device`，不用手写。
+
+##### 3.1.6 实验 10：编译、上板、验证（2026-12-12）
+
+**① 改 dts、编 dtbo、上板**（按 2.2.9「标准上板动作」五步）
+
+```bash
+cd ~/lubancat-repo/code/dts
+make lab_key.dtbo
+fdtoverlay -i base.dtb -o merged.dtb lab_key.dtbo
+dtc -I dtb -O dts merged.dtb | grep -A6 'lab-key {'
+# 期望多出一行：linux,code = <0x1c>;    （KEY_ENTER = 28 = 0x1c）
+```
+
+**② 编驱动、上板**
+
+```bash
+cd ~/lubancat-repo/code/my_drivers/07_labkey
+make
+scp labkey.ko cat@192.168.1.8:/home/cat/lab/
+```
+
+板上：
+
+```bash
+sudo rmmod labkey 2>/dev/null
+sudo dmesg -C
+sudo insmod /home/cat/lab/labkey.ko
+dmesg | grep -Ei 'probe ok|input'
+```
+
+期望两行：
+
+```text
+labkey lab-key: probe ok: gpio40 irq=199 dev=/dev/labkey
+input: lab-key as /devices/platform/lab-key/input/input3
+```
+
+**③ 找设备节点**
+
+```bash
+cat /proc/bus/input/devices | grep -A4 'lab-key'
+# 或
+grep -l 'lab-key' /sys/class/input/event*/device/name 2>/dev/null
+```
+
+**④ 用 evtest 看事件**
+
+```bash
+sudo apt install -y evtest        # 板上有网才装；装不上就用下面的 test_input
+sudo evtest /dev/input/event3     # 换成上一步查到的编号
+```
+
+按一次键，应看到：
+
+```text
+Event: time 1234.567890, type 1 (EV_KEY), code 28 (KEY_ENTER), value 1
+Event: time 1234.567890, -------------- SYN_REPORT ------------
+Event: time 1234.612345, type 1 (EV_KEY), code 28 (KEY_ENTER), value 0
+Event: time 1234.612345, -------------- SYN_REPORT ------------
+```
+
+**⑤ 没有 evtest 时用自写程序**（源码放仓库 `07_labkey/test_input.c`）
+
+```c
+/* test_input.c — 读 /dev/input/eventX，打印 type/code/value */
+#include <stdio.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <linux/input.h>
+
+int main(int argc, char **argv)
+{
+	struct input_event ev;
+	int fd = open(argv[1], O_RDONLY);
+
+	if (fd < 0) { perror("open"); return 1; }
+
+	for (;;) {
+		if (read(fd, &ev, sizeof(ev)) != sizeof(ev)) { perror("read"); break; }
+		printf("type=%u code=%u value=%d\n", ev.type, ev.code, ev.value);
+	}
+	return 0;
+}
+```
+
+```bash
+gcc -O2 -o test_input test_input.c
+sudo ./test_input /dev/input/event3
+```
+
+期望：
+
+```text
+type=1 code=28 value=1
+type=0 code=0 value=0
+type=1 code=28 value=0
+type=0 code=0 value=0
+```
+
+（`type=0` 就是 `EV_SYN`，`value=0` 是 `SYN_REPORT`）
+
+##### 3.1.7 三个观察实验（重点在第一个）
+
+**① 两个进程同时 `evtest`（对比 2.6）**
+
+开两个终端，各跑一次 `sudo evtest /dev/input/event3`，然后按键：
+
+- **两个终端都能看到完整事件** ✅
+- 还记得 2.6 吗？两个进程读 `/dev/labkey` 会**互相抢**——因为那里只有设备级 `event_seq`
+
+**这就是 input 子系统的核心价值**：每个打开的 fd 有自己的 `kfifo`，事件被复制给所有订阅者。桌面环境（X、Wayland、libinput）能同时"看"键盘，靠的就是这个。
+
+**② 只报按下不报松开**
+
+注释掉松开那句 `input_report_key(..., 0)`，再按一次：`evtest` 会显示按下后**一直没松开**。说明事件是"状态变化"，不是"通知"。
+
+**③ 漏 `input_sync()`**
+
+注释掉两处 `input_sync()`，`evtest` **什么都不打印**——事件被压在缓冲里，没有 `SYN_REPORT` 不会递送。
+
+##### 3.1.8 常见报错
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| `dmesg` 没有 `input: lab-key as ...` | `input_register_device()` 失败 | 看 `input_register_device failed: N` 的返回值 |
+| `evtest` 里看不到设备 | 打开的设备节点不对 | `cat /proc/bus/input/devices` 对照名字 |
+| 按键无任何事件 | 漏 `input_sync()`；或键码没 `set_capability` | 两处都检查 |
+| `input_set_capability` 后仍报"不支持该键" | 只设了 `EV_KEY` 但没设具体键码 | `input_set_capability(dev, EV_KEY, keycode)` 一句到位 |
+| 按下有事件、松开没有 | 松开分支没写 `input_report_key(..., 0)` | 补上 |
+| 两个进程只有一个收到 | 用的是 `/dev/labkey` 而不是 `/dev/input/eventN` | input 才有多队列 |
+
+##### 3.1.9 验收（全过才进 3.2）
+
+> 完成后在这里补：`dmesg` 的 input 行、`evtest` 的两次事件、双进程截图。
+
+- [ ] `/proc/device-tree/lab-key/linux,code` 存在（值为 28）
+- [ ] `dmesg` 出现 `input: lab-key as /devices/.../input/inputN`
+- [ ] `evtest` 按一次键看到 `value 1` 与 `value 0` 两条，各带 `SYN_REPORT`
+- [ ] 两个进程同时 `evtest`，**都能**看到事件
+- [ ] 注释 `input_sync()` 后能复现"什么也不打印"
+- [ ] 能说清 input 子系统相比 2.6 手写版多做了哪三件事
+
+##### 3.1.10 与下一步的衔接
+
+3.2 开始碰 I2C：SSD1306 屏。届时 dts 里会用 `reg = <0x3c>` 描述从机地址，驱动用 `i2c_driver` + `of_match_table` 匹配——和本节"一份驱动 + dts 描述实例"是同一套思路，只是总线从 GPIO 换成了 I2C。
 
 #### 3.2 I2C 子系统（1.5 周）
 
@@ -5181,6 +5468,7 @@ $ sudo ls /boot/dtb/overlay/
 - [ ] SSD1306 接线 + `i2cdetect -y 3` 扫到 `3c`（阶段 3 的 3.2 节要用）
 - [x] **实验 8（2.5 中断）完成**（2026-12-12）：节点 `lab-key`（GPIO1_B0 / 40）+ `labkey.ko`（threaded irq + `IRQF_ONESHOT` + 20 ms 消抖 + 300 ms 锁定期 + 等稳定松开）；单次按键中断 +2、计数 +1；长按 3 秒中断 +27、计数 +1。**消抖迭代三代才稳定**（详见 2.5.9）
 - [x] **实验 9（2.6 poll/异步通知）完成**（2026-12-12）：`/dev/labkey` 上线，阻塞读、`poll` 5 秒超时、`SIGIO`、`O_NONBLOCK → EAGAIN` 四条路径全通；踩坑：**极性写反**（ACTIVE_LOW 下 1 = 按下）导致 `poll` 永不触发、**通知时机**放在等松开之后导致事件延迟到拔线（详见 2.6.9）
+- [ ] **实验 10（3.1 input 子系统）进行中**：开始日期 **2026-12-12**，`lab-key` 加 `linux,code`，驱动加 `input_dev`（`input_report_key` + `input_sync`），用 `evtest` 验证
 - [x] ~~2.4 负向实验（四条）~~ **跳过**（2026-12-12 决定：软件链路已验证，负向实验留作复习）
 - [ ] 实验 6：按 2.3.6 把 `labdrv` 升级成 `labdev`（misc 设备 + 两个 sysfs 属性 + 双节点多实例）
 
