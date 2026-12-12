@@ -3282,6 +3282,35 @@ fdtget /boot/dtb/rk3568-lubancat-2n-v3.dtb /__symbols__ pcfg_pull_none
 
 > **v2 与 v3 的覆盖关系**：`v3.dts` 先 `#include "rk3568-lubancat-2n-v2.dts"`，再覆盖几处引脚（2.2.7a 逐行解读过）。所以查"某个脚现在被谁用"时**以 v3 为准，同时看 v2 有没有被覆盖**——两个文件对同一节点路径各写一次时，后加载的 v3 生效。
 
+**电气属性怎么选（本板实测可用的 pcfg 节点）**
+
+`ls /proc/device-tree/pinctrl/ | grep pcfg` 在板上跑出来的就是全部可用项：
+
+| 节点 | 含义 | 典型用途 |
+|---|---|---|
+| `pcfg-pull-none` | 不上下拉 | **推挽输出**：LED、片选、使能脚 |
+| `pcfg-pull-up` | 上拉 | **输入/按键**：默认高，按下接地 |
+| `pcfg-pull-none-smt` | 不上下拉 + 施密特触发 | 缓慢变化的信号抗抖（按键、光耦） |
+| `pcfg-pull-none-drv-level-1/2/3` | 不上下拉 + 驱动强度档位 | 高速/长线：SPI、I2C 长线、时钟 |
+| `pcfg-pull-up-drv-level-1/2` | 上拉 + 驱动强度 | 开漏总线补强上拉 |
+| `pcfg-output-low-pull-down` | 输出低 + 下拉 | 需要"默认低 + 弱下拉"的使能脚 |
+
+三条经验：
+
+1. **本板没有独立的 `pcfg_pull_down`**（只有 `output-low-pull-down`）。需要下拉时自己定义一个，在 overlay 的 `&pinctrl` fragment 里加：
+
+   ```dts
+   lab_pcfg_pull_down: lab-pcfg-pull-down {
+       bias-pull-down;
+   };
+   ```
+
+   然后 `rockchip,pins = <1 RK_PA1 RK_FUNC_GPIO &lab_pcfg_pull_down>;`。
+
+2. **`drv-level` 不是越高越好**：档位越高边沿越陡、功耗和 EMI 越大，短线 I2C/SPI 用 `pull-none` 足够；只有走线长、上拉导致爬升慢时才升档。
+
+3. **按场景对照**：LED（输出）用 `pcfg_pull_none`；按键（输入）用 `pcfg_pull_up` 或 `pcfg_pull_none_smt`（后者需外部上拉）；I2C 用 `pcfg_pull_none`（总线自带外部上拉）。
+
 ##### 2.4.4 驱动：gpiod 五件套
 
 ```c
