@@ -1,0 +1,12 @@
+# 本目录的编译产物（源码入库，产物不入库）
+test_poll
+test_sigio
+test_signal
+*.ko
+*.o
+*.mod
+*.mod.c
+.*.cmd
+Module.symvers
+modules.order
+.tmp_versions/
