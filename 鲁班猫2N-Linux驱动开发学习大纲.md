@@ -1200,6 +1200,68 @@ rk3568.dtsi                        ← SoC 级：所有控制器节点，绝大�
 | `prop = [00 11 22];` | 字节数组 | `of_property_read_u8_array()` | MAC 地址 |
 | `prop = <&other 1 2>, "x";` | 混合（phandle + 参数 + 字符串） | 分段取 | `gpios`、`dmas` |
 
+##### 2.2.4a 三个开头行：`/dts-v1/`、`/plugin/`、`#include`
+
+写 dts 时最容易照抄而不理解的就是这几行。它们管三件不同的事：
+
+| 行 | 谁需要 | 作用 | 漏了会怎样 |
+|---|---|---|---|
+| `/dts-v1/;` | **所有** dts（主树、overlay、dtsi 都算） | 声明语法版本 v1 | 语法错误，`dtc` 直接编不过 |
+| `/plugin/;` | **只有 overlay** | 允许引用外部 label，生成 `__fixups__` / `__local_fixups__` | `ERROR (phandle_references): Reference to non-existent node or label "gpio1"` |
+| `#include <dt-bindings/...>` | **用了宏才需要** | 引入 `GPIO_ACTIVE_LOW`、`RK_PC2` 这类宏 | 宏名被当成普通标识符，`dtc` 报未知 |
+
+**一句话区分**：`/dts-v1/;` 说的是"文件格式"，`/plugin/;` 说的是"文件性质（补丁）"。
+
+**`/ { }` 就是根节点**。一个文件里可以出现多次（厂商 dts 常分段写），它们**合并到同一个根**；根节点没有名字，`/` 是它的特殊写法。
+
+**`#include` 的头文件从哪来**——它不在你的工程目录里，在内核树里，靠 cpp 的 `-I` 找到：
+
+| 写法 | 搜索范围 |
+|---|---|
+| `#include <dt-bindings/gpio/gpio.h>`（尖括号） | **只**搜 `-I` 指定的目录 |
+| `#include "rk3568.dtsi"`（双引号） | 先搜当前文件所在目录，再搜 `-I` |
+
+所以编译 overlay 时 cpp 必须带上：
+
+```bash
+cpp -nostdinc \
+    -I ~/lubancat/kernel/include \
+    -I ~/lubancat/kernel/arch/arm64/include \
+    -undef -D__DTS__ -x assembler-with-cpp \
+    -o /tmp/lab_key.pre.dts lab_key.dts
+```
+
+- `-I`：加一条搜索路径，`<dt-bindings/gpio/gpio.h>` 才能解析成 `~/lubancat/kernel/include/dt-bindings/gpio/gpio.h`
+- `-nostdinc`：**禁用** `/usr/include` 等系统目录，避免误匹配宿主机上同名/不同版本的头
+
+**两段式编译**（`dtc` 没有预处理器，看到 `#include` 只会报语法错）：
+
+```text
+lab_key.dts ──cpp（-I 内核 include）──► /tmp/lab_key.pre.dts ──dtc -@──► lab_key.dtbo
+                    ↑ 展开 #include 与宏                ↑ 只认纯 dts 语法
+```
+
+**用宏还是写数字**：两者等价，但没有 include 时只能写数字。
+
+| 用宏（推荐） | 写数字 | 数字含义 |
+|---|---|---|
+| `<&gpio3 18 GPIO_ACTIVE_LOW>` | `<&gpio3 18 1>` | `GPIO_ACTIVE_LOW` = 1 |
+| `<3 RK_PC2 RK_FUNC_GPIO &pcfg_pull_up>` | `<3 18 0 &pcfg_pull_up>` | `RK_PC2` = 18、`RK_FUNC_GPIO` = 0 |
+
+写数字的好处是 dts 里没有 `#include`，`dtc` 一条命令就能编（`lab_hello.dts` 就是这种）；代价是过两周自己都看不懂那个 `1` 和 `0`。**建议用宏**——内核对 dts 的通用做法，且不受内核版本细节影响。
+
+> 注意 `&pcfg_pull_up` **不是宏，是 label**，指向 `rk3568.dtsi` 里的节点，靠主 dtb 的符号表解析，**不需要 include**。真正需要 include 的只有 `RK_*`、`GPIO_ACTIVE_*` 这类宏。
+
+**验证 include 到底从哪读的**（排查“头文件找不到”最直接）：
+
+```bash
+cpp -nostdinc -I ~/lubancat/kernel/include -I ~/lubancat/kernel/arch/arm64/include \
+    -undef -D__DTS__ -x assembler-with-cpp -H -o /dev/null lab_key.dts 2>&1 | head
+# 会逐行打印每个被 include 的文件路径
+
+cpp -nostdinc -I ~/lubancat/kernel/include -M lab_key.dts    # 另一种：列依赖清单
+```
+
 ##### 2.2.5 六个必须吃透的概念
 
 **(1) `compatible` —— 匹配的唯一钥匙。**
@@ -1972,6 +2034,38 @@ done
 | `__overlay__ { ... }` | 固定名字，里面才是"要合进去的内容" | 新增节点/属性、覆盖属性值 |
 
 所以 overlay 源文件里**看不到完整硬件描述**，只有差异——这也是它安全的原因：合并只在内存里发生，主 dtb 文件一个字节都不改。
+
+**overlay 里的两个"根"，别搞混**
+
+```dts
+/ {                                  ← ① overlay 自己的根：里面只放 fragment@N
+	fragment@0 {
+		target-path = "/";           ← ② 主树的根：决定"往哪合并"
+		__overlay__ {
+			lab_key { ... };         ← ③ 最终挂到主树根下的节点
+		};
+	};
+};
+```
+
+| 位置 | 是谁的根 | 作用 |
+|---|---|---|
+| ① 最外层 `/ { }` | **overlay 这个 blob 的根** | 只是个"装补丁的盒子"，不含硬件描述 |
+| ② `target-path = "/"` | **主 dtb 的根** | 决定合并落点 |
+| ③ `__overlay__ { }` 里的内容 | — | 真正被合并进去的节点/属性 |
+
+**这条最容易犯的错**：想把 `i2c3` 打开，却写成
+
+```dts
+fragment@1 {
+	target-path = "/";          /* ✗ 落点是主树根 */
+	__overlay__ {
+		status = "okay";         /* ✗ 于是在根节点上加了个 status */
+	};
+};
+```
+
+编译能过、合并也不报错，但 **i2c3 一点变化都没有**。正确写法是 `target = <&i2c3>;`（按 label 定位），然后 `__overlay__ { status = "okay"; };`。
 
 **② 编译期：dtc 把跨文件引用变成"待填的洞"**
 
