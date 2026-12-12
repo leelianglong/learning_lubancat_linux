@@ -1,0 +1,33 @@
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/pinctrl/rockchip.h>
+
+/ {
+	fragment@0 {
+		target-path = "/";
+
+		__overlay__ {
+			lab_key: lab-key {
+				compatible = "lubancat,lab-key";
+				key-gpios = <&gpio1 8 GPIO_ACTIVE_LOW>;          /* GPIO1_B0 = 40 */
+				pinctrl-names = "default";
+				pinctrl-0 = <&lab_key_pin>;
+				status = "okay";
+			};
+		};
+	};
+
+	fragment@1 {
+		target = <&pinctrl>;
+
+		__overlay__ {
+			lab_key_pins: lab-key-pins {
+				lab_key_pin: lab-key-pin {
+					rockchip,pins = <1 RK_PB0 RK_FUNC_GPIO &pcfg_pull_up>;
+				};
+			};
+		};
+	};
+};

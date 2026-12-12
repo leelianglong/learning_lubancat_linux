@@ -9,7 +9,7 @@ CPP    ?= cpp
 # 不含 #include 的：一条 dtc 命令就能编
 PLAIN    := $(wildcard merge.dts lab_hello.dts lab_i2c3.dts lab_dev.dts)
 # 含 #include <dt-bindings/...> 的：必须先过 cpp（文件不存在时自动跳过）
-WITH_CPP := $(wildcard lab_gpio.dts lab_led.dts)
+WITH_CPP := $(wildcard lab_gpio.dts lab_led.dts lab_key.dts)
 
 # 4.19 的内核树没有 scripts/dtc/include-prefixes，直接指 include 目录即可
 CPPFLAGS := -nostdinc -I $(KERNEL)/include -I $(KERNEL)/arch/arm64/include \
