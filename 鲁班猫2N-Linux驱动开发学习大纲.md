@@ -3804,7 +3804,7 @@ sudo apt install gpiod && sudo gpioinfo | grep -A1 33
 
 | # | 产物 | 判据 |
 |---|---|---|
-| 1 | 一份带按键节点的 overlay | `/proc/device-tree/lab_key/` 可见，含 `key-gpios`、`pinctrl-0` |
+| 1 | 一份带按键节点的 overlay | `/proc/device-tree/lab-key/` 可见，含 `key-gpios`、`pinctrl-0` |
 | 2 | 驱动 `labkey.ko` | `probe` 打印 `gpio114 irq=N`；`/proc/interrupts` 出现 `lab-key` 一行 |
 | 3 | 按键计数 | 每按一次 `press_count` +1，`dmesg` 有一行 `key pressed` |
 | 4 | 一个观察实验记录 | 长按只计一次（边沿触发 + ONESHOT 的效果） |
@@ -4067,7 +4067,7 @@ cat /proc/interrupts | grep lab-key
 #   57:     0    0    0    0  gpio1 18 Edge   lab-key      ← 计数随按键增长
 
 # ② 按一次键，计数 +1
-cat /sys/devices/platform/lab_key/press_count
+cat /sys/devices/platform/lab-key/press_count
 
 # ③ 看内核日志
 dmesg | tail -3
@@ -4100,7 +4100,7 @@ dmesg | tail -3
 
 > 完成后在这里补：实测日期、`/proc/interrupts` 片段、三组计数的对比。
 
-- [ ] `/proc/device-tree/lab_key/` 存在，`key-gpios`、`pinctrl-0` 都在
+- [ ] `/proc/device-tree/lab-key/` 存在，`key-gpios`、`pinctrl-0` 都在
 - [ ] `insmod` 后打印 `probe ok: gpio114 irq=N`
 - [ ] `/proc/interrupts` 出现 `lab-key` 一行，按一次键计数 +1
 - [ ] `press_count` 与实际按键次数一致
