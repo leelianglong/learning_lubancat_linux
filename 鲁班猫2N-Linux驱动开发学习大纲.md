@@ -4773,15 +4773,18 @@ docker exec -it kbuild bash -lc 'cd /work/lubancat-driver/kernel && make ARCH=ar
 
 ```bash
 df -h ~                    # 至少留 2 GB：.git 大约 300–600 MB
-git --version              # ≥ 2.28 才有 init -b
+git --version              # 2.25 就够用（Ubuntu 20.04 默认版本）
 ```
 
 **② 进内核树初始化**
 
 ```bash
 cd ~/lubancat/kernel
-git init -b main
+git init
+git branch -m main         # 统一分支名，2.28+ 可直接 git init -b main
 ```
+
+> `git init -b main` 需要 git ≥ 2.28；2.25 用上面两步等价。本机实测 2.25，无需升级——`diff`、`checkout`、`stash` 在 2.25 上都完整可用。
 
 **③ 排除构建产物（关键，先做再 add）**
 
