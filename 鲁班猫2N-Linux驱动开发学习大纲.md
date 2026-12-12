@@ -3663,11 +3663,323 @@ sudo apt install gpiod && sudo gpioinfo | grep -A1 33
 
 #### 步骤 2.5 中断（4 天）
 
-- dts 里给中断：GPIO 控制器作 `interrupt-parent`，`interrupts = <RK_PA0 IRQ_TYPE_EDGE_FALLING>`
-- `request_threaded_irq()`：硬中断只做最小动作，线程化下半部做耗时逻辑
-- 触发方式选择（边沿 vs 电平）、共享中断 `IRQF_SHARED`、`IRQF_ONESHOT`
-- 按键消抖：定时器延迟采样，而不是 `mdelay`
-- 调试：`cat /proc/interrupts`
+> **实验 8 开始：2026-12-12**（中断与按键。完成后在 2.5.9 补实测输出与结束日期。）
+
+**目标**：把 2.4 那根"只会输出"的针，换成**输入 + 中断**——按键按下时 CPU 主动被叫醒，而不是靠轮询。这是驱动从"能控制"到"能响应"的分界。
+
+**与前后步骤的分工**：2.4 解决"引脚怎么被正确接管"；2.5 解决"硬件事件怎么变成内核事件"；2.6 在此基础上加 `poll`/`fasync`，让用户态能阻塞等待按键。
+
+##### 2.5.1 本节交付物
+
+| # | 产物 | 判据 |
+|---|---|---|
+| 1 | 一份带按键节点的 overlay | `/proc/device-tree/lab_key/` 可见，含 `key-gpios`、`pinctrl-0` |
+| 2 | 驱动 `labkey.ko` | `probe` 打印 `gpio114 irq=N`；`/proc/interrupts` 出现 `lab-key` 一行 |
+| 3 | 按键计数 | 每按一次 `press_count` +1，`dmesg` 有一行 `key pressed` |
+| 4 | 一个观察实验记录 | 长按只计一次（边沿触发 + ONESHOT 的效果） |
+
+##### 2.5.2 四个必须先分清的概念
+
+| 概念 | 含义 | 本节的取值 |
+|---|---|---|
+| **触发方式** | 什么电信号算"一次中断" | `IRQF_TRIGGER_FALLING`（按下从 1→0） |
+| **上半部（hardirq）** | 中断上下文，不能睡眠、要极快返回 | 这里直接传 `NULL`，全部放线程 |
+| **下半部（threaded）** | 内核线程上下文，**可以 `msleep`** | `labkey_thread()` 里做消抖 + 计数 |
+| **`IRQF_ONESHOT`** | 线程执行期间保持中断屏蔽，防止重入 | 与 threaded handler 搭配使用 |
+
+> 为什么本节用 **threaded irq 而不是定时器消抖**：`devm_request_threaded_irq(dev, irq, NULL, thread_fn, ...)` 把整个处理放到内核线程，里面可以直接 `msleep(20)` 等抖动过去，比"硬中断里 `mod_timer` + 定时器回调"少一半代码。1.4 的 `sys_led` 演示过定时器写法，两种都行。
+
+##### 2.5.3 dts：按键节点 + 上拉
+
+```dts
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/pinctrl/rockchip.h>
+
+/ {
+	fragment@0 {
+		target-path = "/";
+
+		__overlay__ {
+			lab_key: lab-key {
+				compatible = "lubancat,lab-key";
+				key-gpios = <&gpio3 18 GPIO_ACTIVE_LOW>;   /* GPIO3_C2 = 114 */
+				pinctrl-names = "default";
+				pinctrl-0 = <&lab_key_pin>;
+				status = "okay";
+			};
+		};
+	};
+
+	fragment@1 {
+		target = <&pinctrl>;
+
+		__overlay__ {
+			lab_key_pins: lab-key-pins {
+				lab_key_pin: lab-key-pin {
+					rockchip,pins = <3 RK_PC2 RK_FUNC_GPIO &pcfg_pull_up>;
+				};
+			};
+		};
+	};
+};
+```
+
+**三个设计点**：
+
+1. **`pcfg_pull_up`**：按键另一端接 GND，平时靠内部上拉拉高；按下变低 → 产生**下降沿**。
+2. **`GPIO_ACTIVE_LOW`**：告诉内核"低电平表示按下"，`gpiod_get_value()` 返回 1 表示按下，语义更清楚。
+3. **没有写 `interrupts`**：中断号由驱动里 `gpiod_to_irq()` 从 GPIO 推出。写 `interrupts = <18 IRQ_TYPE_EDGE_FALLING>` 也可以，但要保证 bank/pin 与 `key-gpios` 完全一致，写错就是"不触发、不报错"，不值得多一处出错点。
+
+##### 2.5.4 驱动：`labkey.c`
+
+```c
+// SPDX-License-Identifier: GPL-2.0
+#include <linux/module.h>
+#include <linux/platform_device.h>
+#include <linux/of.h>
+#include <linux/gpio/consumer.h>
+#include <linux/interrupt.h>
+#include <linux/delay.h>
+
+#define LABKEY_DEBOUNCE_MS 20
+
+struct labkey {
+	struct device *dev;
+	struct gpio_desc *key;
+	int irq;
+	atomic_t press_count;
+};
+
+static ssize_t press_count_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct labkey *k = dev_get_drvdata(dev);
+
+	return scnprintf(buf, PAGE_SIZE, "%d\n", atomic_read(&k->press_count));
+}
+static DEVICE_ATTR_RO(press_count);
+
+static struct attribute *labkey_attrs[] = {
+	&dev_attr_press_count.attr,
+	NULL,
+};
+static const struct attribute_group labkey_group = {
+	.attrs = labkey_attrs,
+};
+
+/* 线程化下半部：可以睡眠，所以能直接 msleep 消抖 */
+static irqreturn_t labkey_thread(int irq, void *data)
+{
+	struct labkey *k = data;
+
+	msleep(LABKEY_DEBOUNCE_MS);
+
+	/* 抖过去之后再采样：仍为低（按下）才算一次有效按键 */
+	if (gpiod_get_value(k->key) == 0) {
+		atomic_inc(&k->press_count);
+		dev_info(k->dev, "key pressed, count=%d\n",
+			 atomic_read(&k->press_count));
+	}
+	return IRQ_HANDLED;
+}
+
+static int labkey_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct labkey *k;
+	int ret;
+
+	k = devm_kzalloc(dev, sizeof(*k), GFP_KERNEL);
+	if (!k)
+		return -ENOMEM;
+
+	k->dev = dev;
+	atomic_set(&k->press_count, 0);
+
+	k->key = devm_gpiod_get(dev, "key", GPIOD_IN);
+	if (IS_ERR(k->key)) {
+		ret = PTR_ERR(k->key);
+		dev_err(dev, "get key gpio failed: %d\n", ret);
+		return ret;
+	}
+
+	k->irq = gpiod_to_irq(k->key);
+	if (k->irq < 0) {
+		dev_err(dev, "gpiod_to_irq failed: %d\n", k->irq);
+		return k->irq;
+	}
+
+	platform_set_drvdata(pdev, k);
+
+	/* 上半部传 NULL，处理全部放线程；ONESHOT 防止线程执行期间重入 */
+	ret = devm_request_threaded_irq(dev, k->irq, NULL, labkey_thread,
+					IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
+					"lab-key", k);
+	if (ret) {
+		dev_err(dev, "request_threaded_irq failed: %d\n", ret);
+		return ret;
+	}
+
+	ret = devm_device_add_group(dev, &labkey_group);
+	if (ret)
+		return ret;
+
+	dev_info(dev, "probe ok: gpio%d irq=%d\n",
+		 desc_to_gpio(k->key), k->irq);
+	return 0;
+}
+
+static int labkey_remove(struct platform_device *pdev)
+{
+	struct labkey *k = platform_get_drvdata(pdev);
+
+	dev_info(&pdev->dev, "removed, total=%d\n",
+		 atomic_read(&k->press_count));
+	return 0;
+}
+
+static const struct of_device_id labkey_of_match[] = {
+	{ .compatible = "lubancat,lab-key" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, labkey_of_match);
+
+static struct platform_driver labkey_driver = {
+	.probe  = labkey_probe,
+	.remove = labkey_remove,
+	.driver = {
+		.name           = "labkey",
+		.of_match_table = labkey_of_match,
+	},
+};
+module_platform_driver(labkey_driver);
+
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("platform driver demo: gpio key with threaded irq");
+```
+
+**几个不能改的细节**：
+
+| 位置 | 为什么 |
+|---|---|
+| 上半部传 `NULL` | `devm_request_threaded_irq` 允许 hardirq 为 NULL，全部逻辑进线程，最省心 |
+| `IRQF_ONESHOT` | 线程执行期间屏蔽该中断线，避免按住时反复入队 |
+| `msleep` 而不是 `mdelay` | 线程上下文可以睡眠；`mdelay` 是忙等，会把 CPU 占死 |
+| `gpiod_get_value() == 0` | `GPIO_ACTIVE_LOW` 下已是逻辑电平，0 = 按下；若 dts 写成 `ACTIVE_HIGH` 这里要反过来 |
+
+##### 2.5.5 实验 8：接线与上板（2026-12-12）
+
+**接线**（用一个轻触按键，一端 GPIO3_C2、一端 GND）：
+
+```text
+GPIO3_C2 ──── 按键 ──── GND
+```
+
+不需要外部上拉电阻——dts 里的 `pcfg_pull_up` 已经打开内部上拉。
+
+**步骤**：
+
+```bash
+# ① 编 overlay（带 #include，走 cpp）
+cd ~/lubancat-repo/code/dts
+cp lab_gpio.dts lab_key.dts        # 再按 2.5.3 改内容
+make lab_key.dtbo
+
+# ② 离线验证
+scp cat@192.168.1.8:/boot/dtb/rk3568-lubancat-2n-v3.dtb ./base.dtb   # 首次才需要
+fdtoverlay -i base.dtb -o merged.dtb lab_key.dtbo
+dtc -I dtb -O dts merged.dtb | grep -A6 'lab_key {'
+
+# ③ 上板
+scp lab_key.dtbo cat@192.168.1.8:/tmp/
+```
+
+板上：
+
+```bash
+sudo cp /boot/uEnv/uEnvLubanCat2N-V3.txt{,.bak.key}
+sudo cp /tmp/lab_key.dtbo /boot/dtb/overlay/
+sudo sed -i 's|^dtoverlay=.*lab_gpio\.dtbo|#&|' /boot/uEnv/uEnvLubanCat2N-V3.txt
+echo 'dtoverlay=/dtb/overlay/lab_key.dtbo' | sudo tee -a /boot/uEnv/uEnvLubanCat2N-V3.txt
+grep '^dtoverlay=' /boot/uEnv/uEnvLubanCat2N-V3.txt | sort | uniq -c
+sudo reboot
+```
+
+**编译并加载驱动**：
+
+```bash
+cd ~/lubancat-repo/code/my_drivers/07_labkey
+make
+modinfo labkey.ko | grep vermagic
+scp labkey.ko cat@192.168.1.8:/tmp/
+
+# 板上
+sudo dmesg -C
+sudo insmod /tmp/labkey.ko
+dmesg | tail -2
+```
+
+**期望**：
+
+```text
+labkey lab_key: probe ok: gpio114 irq=57
+```
+
+##### 2.5.6 验证（三条）
+
+```bash
+# ① 中断注册成功（最硬的证据）
+cat /proc/interrupts | grep lab-key
+#   57:     0    0    0    0  gpio1 18 Edge   lab-key      ← 计数随按键增长
+
+# ② 按一次键，计数 +1
+cat /sys/devices/platform/lab_key/press_count
+
+# ③ 看内核日志
+dmesg | tail -3
+#   labkey lab_key: key pressed, count=1
+```
+
+> **关键观察**：`/proc/interrupts` 的计数是**硬件中断次数**，`press_count` 是**消抖后认定的按键次数**。两者可能不一致——快速抖动时前者会多、后者被 `msleep(20)` 滤掉一部分，这正是消抖在起作用。
+
+##### 2.5.7 三个观察实验（不写代码，各 3 分钟）
+
+| # | 操作 | 预期 | 说明 |
+|---|---|---|---|
+| ① | 按住不放 3 秒 | `press_count` 只 +1 | 下降沿只在按下那一刻产生一次；`ONESHOT` 也阻止重入 |
+| ② | 快速连按 10 次 | `/proc/interrupts` 的计数 ≥ `press_count` | 抖动被 20 ms 延迟采样滤掉 |
+| ③ | 把 `msleep(20)` 注释掉重编 | 一次按键可能 +2～+3 | 亲眼看到"为什么必须消抖" |
+
+##### 2.5.8 常见报错
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| `get key gpio failed: -2` | dts 里没有 `key-gpios` | 属性名必须是 `<name>-gpios` |
+| `get key gpio failed: -16` | 该 GPIO 已被其它驱动占用 | 换一个脚，或看 `/sys/kernel/debug/gpio` 谁占了 |
+| `gpiod_to_irq failed: -6` | 这个 GPIO 控制器不支持中断 | 换到支持中断的 bank（RK3568 的 GPIO0–4 都支持，一般是别的原因） |
+| `request_threaded_irq failed: -22` | 缺 `IRQF_ONESHOT` 或 flags 非法 | 检查 flags 组合 |
+| `/proc/interrupts` 里没有 `lab-key` | 中断没注册成功 | 看 `dmesg` 的 `request_threaded_irq failed` |
+| 按键没反应，但中断计数在涨 | 极性/上拉配置不对 | 确认 `pcfg_pull_up` + `GPIO_ACTIVE_LOW` |
+| 计数乱跳 | 没有消抖 | 确认 `msleep` 真的执行了 |
+
+##### 2.5.9 验收（全过才进 2.6）
+
+> 完成后在这里补：实测日期、`/proc/interrupts` 片段、三组计数的对比。
+
+- [ ] `/proc/device-tree/lab_key/` 存在，`key-gpios`、`pinctrl-0` 都在
+- [ ] `insmod` 后打印 `probe ok: gpio114 irq=N`
+- [ ] `/proc/interrupts` 出现 `lab-key` 一行，按一次键计数 +1
+- [ ] `press_count` 与实际按键次数一致
+- [ ] 按住 3 秒只 +1（边沿触发 + ONESHOT 生效）
+- [ ] 注释掉 `msleep` 后能复现"一次按键多次计数"
+- [ ] 能解释 `/proc/interrupts` 计数与 `press_count` 为什么可能不同
+
+##### 2.5.10 与下一步的衔接
+
+2.6 在同一份按键驱动上加 `poll`/`fasync`：把 `press_count` 的变化变成 `EPOLLIN` 事件，让用户态不用轮询 `cat`，而是阻塞在 `poll()` 上——那时 `dmesg` 里的一次 `key pressed`，就对应用户态一次 `read()` 返回。
 
 #### 步骤 2.6 阻塞 / poll / 异步通知（3 天）
 
@@ -4083,6 +4395,8 @@ $ sudo ls /boot/dtb/overlay/
 - [ ] 板端 `sudo apt install linux-headers-4.19.232`，`ls /lib/modules/$(uname -r)/build/Makefile` 通过
 - [ ] 板端 `dtc -I dtb -O dts /boot/dtb/rk3568-lubancat-2n-v3.dtb` 反编译**主 dtb** 存档：overlay 侧已确认 I2C3 变 `okay`，但主 dtb 的原始 `status` 值得留底（2.2.8）
 - [ ] SSD1306 接线 + `i2cdetect -y 3` 扫到 `3c`（阶段 3 的 3.2 节要用）
+- [ ] **实验 8（2.5 中断）进行中**：开始日期 **2026-12-12**，节点 `lab_key`（GPIO3_C2）+ `labkey.ko`（threaded irq + 消抖 + `press_count`）
+- [x] ~~2.4 负向实验（四条）~~ **跳过**（2026-12-12 决定：软件链路已验证，负向实验留作复习）
 - [ ] 实验 6：按 2.3.6 把 `labdrv` 升级成 `labdev`（misc 设备 + 两个 sysfs 属性 + 双节点多实例）
 
 **已完成**（留档，便于回看时间线）
