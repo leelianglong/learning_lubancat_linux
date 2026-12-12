@@ -3909,13 +3909,15 @@ static const struct attribute_group labkey_group = {
 static irqreturn_t labkey_thread(int irq, void *data)
 {
 	struct labkey *k = data;
-	int i, stable_high = 0;
+	int i, stable_release = 0;
 
 	/* ① 先等抖动过去 */
 	msleep(LABKEY_DEBOUNCE_MS);
 
-	/* ② 仍为低才认按下；已松开说明只是抖动 */
-	if (gpiod_get_value(k->key) != 0)
+	/* ② gpiod_get_value 返回逻辑值（ACTIVE_LOW 已取反）：1 = 按下、0 = 松开。
+	 *    为 0 说明刚才只是抖动，直接返回。
+	 */
+	if (!gpiod_get_value(k->key))
 		return IRQ_HANDLED;
 
 	/* ③ 锁定期：抑制极短间隔的重复边沿 */
@@ -3927,17 +3929,17 @@ static irqreturn_t labkey_thread(int irq, void *data)
 	dev_info(k->dev, "key pressed, count=%d\n",
 		 atomic_read(k->press_count));
 
-	/* ④ 等"稳定松开"：连续 LABKEY_RELEASE_MS 都是高电平才算一次按键结束。
+	/* ④ 等"稳定松开"：连续 LABKEY_RELEASE_MS 都是逻辑 0（松开）才算一次按键结束。
 	 *    线材回弹造成的二次触碰会晚到几百毫秒，只有这样才能把它归入同一次。
 	 *    最多等 4 秒，避免卡死线程。
 	 */
 	for (i = 0; i < 400; i++) {
-		if (gpiod_get_value(k->key))
-			stable_high++;
+		if (!gpiod_get_value(k->key))
+			stable_release++;
 		else
-			stable_high = 0;        /* 又变低，重新计时 */
+			stable_release = 0;     /* 又按下去了，重新计时 */
 
-		if (stable_high * 10 >= LABKEY_RELEASE_MS)
+		if (stable_release * 10 >= LABKEY_RELEASE_MS)
 			break;
 		msleep(10);
 	}
@@ -4027,7 +4029,7 @@ MODULE_DESCRIPTION("platform driver demo: gpio key with threaded irq");
 | 上半部传 `NULL` | `devm_request_threaded_irq` 允许 hardirq 为 NULL，全部逻辑进线程，最省心 |
 | `IRQF_ONESHOT` | 线程执行期间屏蔽该中断线，避免按住时反复入队 |
 | `msleep` 而不是 `mdelay` | 线程上下文可以睡眠；`mdelay` 是忙等，会把 CPU 占死 |
-| `gpiod_get_value() == 0` | `GPIO_ACTIVE_LOW` 下已是逻辑电平，0 = 按下；若 dts 写成 `ACTIVE_HIGH` 这里要反过来 |
+| **`gpiod_get_value()` 返回逻辑值** | `GPIO_ACTIVE_LOW` 会被**取反**：**按下 = 1，松开 = 0**。写反了会"偶尔工作"——抖动时偶尔采到反向电平，`cat` 看起来正常，一接 `poll` 就暴露（实测踩过） |
 | **③ 300 ms 锁定期** | `IRQF_ONESHOT` 只挡“线程执行期间”的重入，挡不住线程返回后才到的边沿 |
 | **④ 等“稳定松开”** | 线材回弹造成的二次触碰会晚到 0.4–0.9 秒，只有“连续高电平 50 ms”才能把它归入同一次按键 |
 
@@ -4159,6 +4161,10 @@ $ cat /proc/interrupts | grep lab-key
 | v3 | 同上 | 长按 3 秒 | +27 | **+1** | ✅ 一个“按下→松开”周期只算一次 |
 
 **关键经验**：写 `msleep(20)` 只解决“抖动后立刻松开”的情况；**线材回弹造成的二次触碰会晚到几百毫秒**，必须靠“等稳定松开”把它归入同一次按键。`IRQF_ONESHOT` 只保证线程执行期间不重入，管不了线程返回之后才到的边沿。
+
+**⚠️ 2026-12-12 晚修正**：上面 v1–v3 的实测是在**极性写反**的代码上做的——当时判断写的是"0 = 按下"，而 `gpiod_get_value()` 在 `GPIO_ACTIVE_LOW` 下返回逻辑值（**1 = 按下**）。因为抖动能偶尔采到反向电平，计数"看起来正常"，直到 2.6 接上 `poll` 才暴露（`poll` 永远超时）。
+>
+> 修正极性后重新验证：**插入即计数、按住 3 秒仍只 +1**，结论不变（见 2.6.9）。教训：**错的东西也能"偶尔工作"，只有换一种验证方式才能发现。**
 
 另外：手拿杜邦线点排针的抖动比机械按键脏得多——一次触碰可产生 100+ 次硬件中断。**能用硬件解决（插紧、换短线、加 100 nF 电容）就不要靠软件硬扛**。
 
@@ -4354,7 +4360,7 @@ static const struct file_operations labkey_fops = {
 
 **③ 中断线程里"发通知"**
 
-在 2.5 的 `labkey_thread()` 计数之后，加三行：
+在 2.5 的 `labkey_thread()` **计数之后、等"稳定松开"之前**加三行——**按下就发布事件**，不要等松手（实测：放在等松开之后，`poll` 要等你拔线才返回，很容易被误判成"驱动没工作"）：
 
 ```c
 	atomic_inc(&k->press_count);
@@ -4540,13 +4546,47 @@ EOF
 
 ##### 2.6.9 验收（全过算阶段 2 结束）
 
-- [ ] `/dev/labkey` 存在，`cat` 会阻塞，按键后打印 `count=N`
-- [ ] `test_poll` 能阻塞等待，按键立刻返回，5 秒无事件打印 timeout
-- [ ] `test_sigio` 收到 `SIGIO` 后读出一行
-- [ ] `O_NONBLOCK` 下无事件时返回 `EAGAIN`
-- [ ] 按住 3 秒只产生一次事件（2.5 的消抖仍然有效）
-- [ ] 能说清 `wait_event_interruptible` 的条件参数为什么能避免"唤醒丢失"
-- [ ] 能说清 `event_seq` / `read_seq` 两个序号的作用
+> **实验 9 实测（2026-12-12，开始与完成同一天）**。三条路径全部通过：
+
+```text
+$ ls -l /dev/labkey
+crw-rw-rw- 1 root root 10, 60 ... /dev/labkey
+
+$ cat /dev/labkey            # 阻塞读：插入杜邦线打印一行
+count=1
+count=2
+
+$ ./test_poll                # poll：插入瞬间返回，未插入时 5 秒超时
+[timeout] 5 秒无事件
+[timeout] 5 秒无事件
+[event] count=1
+[timeout] 5 秒无事件
+[event] count=2
+
+$ ./test_signal              # SIGIO：插入瞬间收到信号
+waiting SIGIO... (插拔杜邦线，Ctrl+C 退出)
+[SIGIO] count=4
+[SIGIO] count=5
+
+$ python3 -c '...O_NONBLOCK 读...'
+errno: EAGAIN
+```
+
+**这轮踩到的两个坑**（比顺利跑通更有价值）：
+
+| 坑 | 现象 | 根因 |
+|---|---|---|
+| **极性反了** | `cat` 能打印（看似正常），`poll` 永远超时；偶尔在"松动瞬间"冒出一次事件 | 代码写的是"0 = 按下"，但 `gpiod_get_value()` 返回**逻辑值**（ACTIVE_LOW 取反），实际 **1 = 按下**。抖动能偶尔采到反向电平，所以错的东西也会"偶尔工作" |
+| **通知时机** | 插入后无事件，要等拔出（松手）才打印 | `wake_up`/`kill_fasync` 放在"等稳定松开"之后；改为**计数后立刻通知**，事件才与"按下"对齐 |
+
+- [x] `/dev/labkey` 存在，`cat` 会阻塞，插入后打印 `count=N`
+- [x] `test_poll` 能阻塞等待，插入瞬间返回，无事件时 5 秒超时
+- [x] `test_signal` 收到 `SIGIO` 后读出一行
+- [x] `O_NONBLOCK` 下无事件时返回 `EAGAIN`
+- [x] 按住 3 秒只产生一次事件（2.5 的消抖仍有效）
+- [x] 能说清 `wait_event_interruptible` 的条件参数为什么能避免"唤醒丢失"
+- [x] 能说清 `event_seq` / `read_seq` 两个序号的作用
+- [x] 知道**两个进程同时读会抢事件**（`event_seq`/`read_seq` 是设备级，不是 per-fd）——这正是 input 子系统要解决的
 
 ##### 2.6.10 与阶段 3 的衔接
 
@@ -5095,7 +5135,7 @@ $ sudo ls /boot/dtb/overlay/
 - [ ] 板端 `dtc -I dtb -O dts /boot/dtb/rk3568-lubancat-2n-v3.dtb` 反编译**主 dtb** 存档：overlay 侧已确认 I2C3 变 `okay`，但主 dtb 的原始 `status` 值得留底（2.2.8）
 - [ ] SSD1306 接线 + `i2cdetect -y 3` 扫到 `3c`（阶段 3 的 3.2 节要用）
 - [x] **实验 8（2.5 中断）完成**（2026-12-12）：节点 `lab-key`（GPIO1_B0 / 40）+ `labkey.ko`（threaded irq + `IRQF_ONESHOT` + 20 ms 消抖 + 300 ms 锁定期 + 等稳定松开）；单次按键中断 +2、计数 +1；长按 3 秒中断 +27、计数 +1。**消抖迭代三代才稳定**（详见 2.5.9）
-- [ ] **实验 9（2.6 poll/异步通知）进行中**：开始日期 **2026-12-12**，在 `labkey` 上加 `/dev/labkey`（等待队列 + `poll` + `fasync`）
+- [x] **实验 9（2.6 poll/异步通知）完成**（2026-12-12）：`/dev/labkey` 上线，阻塞读、`poll` 5 秒超时、`SIGIO`、`O_NONBLOCK → EAGAIN` 四条路径全通；踩坑：**极性写反**（ACTIVE_LOW 下 1 = 按下）导致 `poll` 永不触发、**通知时机**放在等松开之后导致事件延迟到拔线（详见 2.6.9）
 - [x] ~~2.4 负向实验（四条）~~ **跳过**（2026-12-12 决定：软件链路已验证，负向实验留作复习）
 - [ ] 实验 6：按 2.3.6 把 `labdrv` 升级成 `labdev`（misc 设备 + 两个 sysfs 属性 + 双节点多实例）
 
@@ -5133,6 +5173,7 @@ $ sudo ls /boot/dtb/overlay/
 | 2026-12-05 | **大纲进度同步 + 2.3 展开**：11.3 按实验 2/3 结果重排，11.5 三个入口改为 2.3 → 40pin 接线 → 备份校验，11.6 更正云主机内存为 2 GiB；2.3 由 5 条要点扩为完整章节（`labdev` 完整代码、`devm` 错误路径、sysfs 规约、双节点多实例、三条负向实验、验收清单） |
 | 2026-12-12 | **阶段 2.4 打通**：`lab_gpio` overlay 上板（离线 `fdtoverlay` 先验过，phandle `0xfb`/`0x322` 全部解析）；`labled.ko` 用 `devm_gpiod_get("led")` 拿到 gpio33，`echo 1/0` 使 `debug/gpio` 在 `out lo`/`out hi` 间翻转。踩坑：① 写 1 灯不亮——针上没负载，板载闪烁灯属 LED 子系统；② `/sys/kernel/debug/pinctrl/` 在本板不存在，`pinmux-pins` 不可用，改用 `debug/gpio` + 万用表 |
 | 2026-12-12 | **阶段 2.5 打通（中断）**：`lab-key` 节点（GPIO1_B0/40，原 GPIO3_C2 被 `disable` 占用）+ `labkey.ko`（threaded irq，上半部 NULL、`IRQF_ONESHOT`）。消抖迭代三代：20 ms 版一次触碰计 2 次（两沿相隔 53 ms）→ 50 ms + 200 ms 锁定期仍把 5 次点成 8 次（杜邦线回弹 0.38–0.87 s）→ **20 ms + 300 ms 锁定期 + 等稳定松开**后单次 +1、长按 3 秒 +1。经验：`ONESHOT` 只管线程内重入，回弹造成的二次触碰必须靠“稳定松开”归并 |
+| 2026-12-12 | **阶段 2.6 打通（poll/异步通知）**：`labkey` 加 misc 设备 `/dev/labkey` + 等待队列 + `event_seq/read_seq` + `fasync`。阻塞读、`poll`、`SIGIO`、`O_NONBLOCK→EAGAIN` 全部验证。踩两个坑：① **极性反了**——`gpiod_get_value()` 返回逻辑值，ACTIVE_LOW 下 1 = 按下，写成 0 = 按下导致 `poll` 永不触发（`cat` 却能"偶尔工作"，因为抖动会采到反向电平）；② **通知放在等松开之后**，事件要等拔线才发布，改为"计数后立刻通知" |
 | 2026-12-05 晚 | **阶段 2.2 收官**：实验 4 `lab_gpio` 用 `fdtoverlay` 离线合并一次通过（三个 fixup 全解析，`led-gpios` 3 cell、`pinctrl-0` 与 `lab-gpio-pin` phandle 互指），**没有为此重启一次**；实验 5 `labdrv` 上板 `probe` 打印 `greeting`/`magic`/`probe ok, node = /lab_hello`，`rmmod` 干净。踩坑：`lab_gpio.dts` 未创建时 `cpp` 报"文件不存在 + `-x` 无效"两条互相牵连的信息；`$K` 变量在新终端里为空导致 `-I` 指错 |
 | 2026-12-05 深夜 | **阶段 2.3 实验 6 完成**：`labdev`（misc 设备 + 两个 sysfs 属性 + `devm_*` + `ida`）一次编译通过，`lab-dev0`/`lab-dev1` 双节点同时 probe，`/dev/labdevN` 与 `/sys/devices/platform/lab-devN/` 都在，两个 `magic` 各是 `0x1234`/`0x5678`。**发现并记录 `/dev` 编号与节点名错位**：`ida_simple_get` 分配的是 probe 顺序，与 dts 书写顺序无关（本次 `lab-dev1` 先 probe → `id=0`），已写进 2.3.6 并给出用 `of_alias_get_id()` 或 `reg` 稳定的做法。操作坑：`/tmp` 是 tmpfs，**先 scp 再重启就白推**——正确顺序是"重启验节点 → 再 scp .ko → insmod" |
 

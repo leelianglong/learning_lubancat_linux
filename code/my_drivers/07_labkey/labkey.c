@@ -5,8 +5,18 @@
 #include <linux/gpio/consumer.h>
 #include <linux/interrupt.h>
 #include <linux/delay.h>
+#include <linux/jiffies.h>
+#include <linux/miscdevice.h>
+#include <linux/fs.h>
+#include <linux/uaccess.h>
+#include <linux/wait.h>
+#include <linux/poll.h>
+#include <linux/signal.h>
+
 
 #define LABKEY_DEBOUNCE_MS 20
+#define LABKEY_LOCKOUT_MS 300
+#define LABKEY_RELEASE_MS 50
 
 struct labkey {
     struct device* dev;
@@ -14,13 +24,24 @@ struct labkey {
     int irq;
     atomic_t press_count;
     unsigned long last_press;      /* jiffies，新增 */
+
+	/* 2.6 新增：字符设备与事件通知 */
+	struct miscdevice mdev;
+	wait_queue_head_t wq;
+	atomic_t event_seq;            /* 每按一次 +1 */
+	atomic_t read_seq;             /* 用户已读到的序号 */
+	struct fasync_struct *fasync;
 };
 
-static ssize_t press_count_show(struct device *dev, struct device_attribute* addr, char* buf) {
-    struct labkey *k = dev_get_drvdata(dev);
+/* ---------- sysfs：press_count ---------- */
+
+static ssize_t press_count_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct labkey *k = dev_get_drvdata(dev);
+
 	return scnprintf(buf, PAGE_SIZE, "%d\n", atomic_read(&k->press_count));
 }
-
 static DEVICE_ATTR_RO(press_count);
 
 static struct attribute *labkey_attrs[] = {
@@ -31,21 +52,108 @@ static const struct attribute_group labkey_group = {
 	.attrs = labkey_attrs,
 };
 
+
+/* ---------- 字符设备：read / poll / fasync ---------- */
+
+static bool labkey_has_event(struct labkey *k)
+{
+	return atomic_read(&k->event_seq) != atomic_read(&k->read_seq);
+}
+
+static int labkey_open(struct inode *inode, struct file *fp)
+{
+	struct labkey *k = container_of(fp->private_data, struct labkey, mdev);
+
+	/* 打开时把"已读序号"对齐到当前事件，避免立刻读到旧事件 */
+	atomic_set(&k->read_seq, atomic_read(&k->event_seq));
+	return 0;
+}
+
+static ssize_t labkey_read(struct file *fp, char __user *buf,
+			   size_t len, loff_t *off)
+{
+	struct labkey *k = container_of(fp->private_data, struct labkey, mdev);
+	char out[32];
+	unsigned int seq;
+	int n;
+
+	if (len < 2)
+		return -EINVAL;
+
+	if (fp->f_flags & O_NONBLOCK) {
+		/* 非阻塞：没事件立刻返回 */
+		if (!labkey_has_event(k))
+			return -EAGAIN;
+	} else {
+		/* 阻塞：睡在等待队列上，条件由内核在唤醒前后各检查一次 */
+		if (wait_event_interruptible(k->wq, labkey_has_event(k)))
+			return -ERESTARTSYS;
+	}
+
+	seq = atomic_read(&k->event_seq);
+	atomic_set(&k->read_seq, seq);
+
+	n = scnprintf(out, sizeof(out), "count=%u\n", seq);
+	if ((size_t)n > len)
+		n = len;
+	if (copy_to_user(buf, out, n))
+		return -EFAULT;
+
+	return n;
+}
+
+static __poll_t labkey_poll(struct file *fp, poll_table *wait)
+{
+	struct labkey *k = container_of(fp->private_data, struct labkey, mdev);
+	__poll_t mask = 0;
+
+	poll_wait(fp, &k->wq, wait);
+
+	if (labkey_has_event(k))
+		mask |= EPOLLIN | EPOLLRDNORM;
+
+	return mask;
+}
+
+static int labkey_fasync(int fd, struct file *fp, int on)
+{
+	struct labkey *k = container_of(fp->private_data, struct labkey, mdev);
+
+	return fasync_helper(fd, fp, on, &k->fasync);
+}
+
+static int labkey_release(struct inode *inode, struct file *fp)
+{
+	/* 清理 fasync 链表，漏了会在卸载时炸 */
+	return labkey_fasync(-1, fp, 0);
+}
+
+static const struct file_operations labkey_fops = {
+	.owner   = THIS_MODULE,
+	.open    = labkey_open,
+	.read    = labkey_read,
+	.poll    = labkey_poll,
+	.fasync  = labkey_fasync,
+	.release = labkey_release,
+	.llseek  = no_llseek,
+};
+
+/* ---------- 中断：消抖 + 计数 + 通知 ---------- */
 /* 线程化下半部：可以睡眠，所以能直接 msleep 消抖 */
 static irqreturn_t labkey_thread(int irq, void *data)
 {
 	struct labkey *k = data;
-	int i, stable_high = 0;
+	int i, stable_release = 0;
 
 	/* ① 先等抖动过去 */
 	msleep(LABKEY_DEBOUNCE_MS);
 
-	/* ② 仍为低才认按下 */
-	if (gpiod_get_value(k->key) != 0)
+	/* ② 逻辑值 0 = 松开，说明刚才只是抖动；1 = 按下才继续 */
+	if (!gpiod_get_value(k->key))
 		return IRQ_HANDLED;
 
-	/* ③ 锁定期：抑制极短间隔的重复 */
-	if (time_before(jiffies, k->last_press + msecs_to_jiffies(300)))
+	/* ③ 锁定期 */
+	if (time_before(jiffies, k->last_press + msecs_to_jiffies(LABKEY_LOCKOUT_MS)))
 		return IRQ_HANDLED;
 	k->last_press = jiffies;
 
@@ -53,14 +161,19 @@ static irqreturn_t labkey_thread(int irq, void *data)
 	dev_info(k->dev, "key pressed, count=%d\n",
 		 atomic_read(&k->press_count));
 
-	/* ④ 等"稳定松开"：连续 5 次采样（50 ms）都是高才算真的松开 */
-	for (i = 0; i < 400; i++) {          /* 最多等 4 秒 */
-		if (gpiod_get_value(k->key))
-			stable_high++;
-		else
-			stable_high = 0;        /* 又碰到低电平，重新计数 */
+    /* ⑤ 通知 */
+	atomic_inc(&k->event_seq);
+	wake_up_interruptible(&k->wq);
+	kill_fasync(&k->fasync, SIGIO, POLL_IN);
 
-		if (stable_high >= 5)
+	/* ④ 等"稳定松开"：连续 5 次采样都是逻辑 0 才算一次按键结束 */
+	for (i = 0; i < 400; i++) {
+		if (!gpiod_get_value(k->key))
+			stable_release++;
+		else
+			stable_release = 0;     /* 又按下去了，重新计时 */
+
+		if (stable_release * 10 >= LABKEY_RELEASE_MS)
 			break;
 		msleep(10);
 	}
@@ -80,6 +193,9 @@ static int labkey_probe(struct platform_device *pdev)
 
 	k->dev = dev;
 	atomic_set(&k->press_count, 0);
+	atomic_set(&k->event_seq, 0);
+	atomic_set(&k->read_seq, 0);
+	init_waitqueue_head(&k->wq);
 
 	k->key = devm_gpiod_get(dev, "key", GPIOD_IN);
 	if (IS_ERR(k->key)) {
@@ -105,19 +221,34 @@ static int labkey_probe(struct platform_device *pdev)
 		return ret;
 	}
 
-	ret = devm_device_add_group(dev, &labkey_group);
-	if (ret)
-		return ret;
+	/* 字符设备 */
+	k->mdev.minor = MISC_DYNAMIC_MINOR;
+	k->mdev.name  = "labkey";
+	k->mdev.fops  = &labkey_fops;
+	k->mdev.mode  = 0666;
 
-	dev_info(dev, "probe ok: gpio%d irq=%d\n",
-		 desc_to_gpio(k->key), k->irq);
+	ret = misc_register(&k->mdev);
+	if (ret) {
+		dev_err(dev, "misc_register failed: %d\n", ret);
+		return ret;
+	}
+
+	ret = devm_device_add_group(dev, &labkey_group);
+	if (ret) {
+		dev_err(dev, "add sysfs group failed: %d\n", ret);
+		misc_deregister(&k->mdev);
+		return ret;
+	}
+
+	dev_info(dev, "probe ok: gpio%d irq=%d dev=/dev/%s\n",
+		 desc_to_gpio(k->key), k->irq, k->mdev.name);
 	return 0;
 }
 
 static int labkey_remove(struct platform_device *pdev)
 {
 	struct labkey *k = platform_get_drvdata(pdev);
-
+    misc_deregister(&k->mdev);
 	dev_info(&pdev->dev, "removed, total=%d\n",
 		 atomic_read(&k->press_count));
 	return 0;
@@ -140,4 +271,4 @@ static struct platform_driver labkey_driver = {
 module_platform_driver(labkey_driver);
 
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("platform driver demo: gpio key with threaded irq");
+MODULE_DESCRIPTION("platform driver demo: gpio key with threaded irq + poll/fasync");
