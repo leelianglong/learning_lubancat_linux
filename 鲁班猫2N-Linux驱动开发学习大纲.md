@@ -2186,6 +2186,43 @@ overlay 的工作流里有**两条线**，最常见的一个误解是把它们�
 
 > **一句话**：你只负责两件事——**写差异（dtbo）** 和 **告诉 U-Boot 加载它（uEnv）**。合并是开机那一刻在内存里发生的；`fdtoverlay` 只是你在 PC 上把那次合并"预演"一遍，好把 label 找不到这类错误提前暴露。
 
+**标准上板动作（每次都是这五步，照抄）**
+
+| 步 | 在哪 | 命令 | 忘了会怎样 |
+|---|---|---|---|
+| ① 传 | PC | `scp lab_key.dtbo cat@192.168.1.8:/tmp/` | 板上没有文件，后面 `cp` 报错 |
+| ② 放 | 板上 | `sudo cp /tmp/lab_key.dtbo /boot/dtb/overlay/` | **静默失败**：uEnv 有行、文件不在，overlay 不生效 |
+| ③ 登记 | 板上 | 改 uEnv 的 `dtoverlay=` 行（先备份） | 文件在、没人加载 |
+| ④ 核对 | 板上 | 三条 `ls` / `grep` 都要有输出 | 带病重启，30 秒白等 |
+| ⑤ 重启 | 板上 | `sudo reboot` | 改了不生效 |
+
+```bash
+# ① PC 上
+scp lab_key.dtbo cat@192.168.1.8:/tmp/
+
+# ② 板上：必须先放文件，再改 uEnv
+sudo cp /tmp/lab_key.dtbo /boot/dtb/overlay/
+
+# ③ 板上：备份 + 注释旧实验 + 追加新行
+sudo cp /boot/uEnv/uEnvLubanCat2N-V3.txt{,.bak.$(date +%m%d-%H%M)}
+sudo sed -i 's|^dtoverlay=.*lab_gpio\.dtbo|#&|' /boot/uEnv/uEnvLubanCat2N-V3.txt
+echo 'dtoverlay=/dtb/overlay/lab_key.dtbo' | sudo tee -a /boot/uEnv/uEnvLubanCat2N-V3.txt
+
+# ④ 核对：三条都必须有输出
+ls -l /boot/dtb/overlay/lab_key.dtbo
+grep -n 'lab_key' /boot/uEnv/uEnvLubanCat2N-V3.txt
+grep '^dtoverlay=' /boot/uEnv/uEnvLubanCat2N-V3.txt | sort | uniq -c
+
+# ⑤ 重启
+sudo reboot
+```
+
+**三个必须记住的点**：
+
+1. **`cp` 没有回显 ≠ 成功**。`sudo cp` 成功时什么都不打印，失败时可能被前面的输出淹没。所以第 ④ 步的 `ls -l` 不是可选项——**它是唯一能确认文件到位的方式**。
+2. **顺序：先放文件，再改 uEnv**。反了的话，U-Boot 读到一行指向不存在文件的 `dtoverlay=`，**不报错、静默跳过**，表现就是"节点没出现，dmesg 干净"。
+3. **`/tmp` 是 tmpfs，重启即清**。`.dtbo` 最终必须落在 `/boot/dtb/overlay/`（磁盘），否则下次开机就没了。同理 `.ko` 也别放 `/tmp`，建议 `/home/cat/lab/`。
+
 **为什么 overlay 源文件放在仓库里，而不是内核树里**
 
 | 目录 | 内容 | 理由 |
