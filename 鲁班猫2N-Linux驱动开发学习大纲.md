@@ -4285,6 +4285,142 @@ aarch64-linux-gnu-addr2line -e vmlinux -f 0xffff0000xxxxxxxx
 
 ---
 
+### 7.2 设备树命令速查（dts / dtbo / fdtoverlay）
+
+> 本章前面是“坑位”，这里补一份命令清单——设备树相关的命令散落在 2.2.6、2.2.9、2.2.12 各处，集中放一份便于随时翻。
+
+#### 编译与反编译
+
+| 命令 | 作用 |
+|---|---|
+| `cpp -nostdinc -I <kernel>/include -I <kernel>/arch/arm64/include -undef -D__DTS__ -x assembler-with-cpp -o x.pre.dts x.dts` | 预处理：展开 `#include` 与宏 |
+| `dtc -@ -I dts -O dtb -o x.dtbo x.pre.dts` | 编译成 dtb / dtbo |
+| `dtc -I dtb -O dts x.dtbo` | 反编译成文本（输出到 stdout） |
+| `dtc -I dtb -O dts x.dtbo -o x.dts` | 反编译并写文件 |
+| `dtc -I dtb -O dts x.dtb > /dev/null` | 只做语法校验，看有无 Warning/Error |
+
+**overlay 的完整编译链**（两段式，`dtc` 没有预处理器）：
+
+```bash
+cpp -nostdinc -I ~/lubancat/kernel/include \
+    -I ~/lubancat/kernel/arch/arm64/include \
+    -undef -D__DTS__ -x assembler-with-cpp \
+    -o /tmp/lab_key.pre.dts lab_key.dts
+dtc -@ -I dts -O dtb -o lab_key.dtbo /tmp/lab_key.pre.dts
+```
+
+#### 合并（离线验证）
+
+| 命令 | 作用 |
+|---|---|
+| `fdtoverlay -i base.dtb -o merged.dtb x.dtbo` | 把 dtbo 合并进 base |
+| `fdtoverlay -i base.dtb -o merged.dtb a.dtbo b.dtbo` | 按顺序合并多个（语义同 uEnv 多行 `dtoverlay=`） |
+| `fdtoverlay -i base.dtb -o /dev/null x.dtbo` | 只验证能否合并成功，不留产物 |
+
+**成功时没有任何输出**；失败打印 `Failed to apply ... FDT_ERR_xxx`。
+
+#### 查询（fdtget）
+
+| 命令 | 作用 |
+|---|---|
+| `fdtget base.dtb /__symbols__ gpio1` | 查 label 是否在符号表（查不到 = 主 dtb 没 `-@`） |
+| `fdtget base.dtb /lab-key compatible` | 读字符串属性 |
+| `fdtget -t x base.dtb /lab-key key-gpios` | 按十六进制读数值属性 |
+| `fdtget -l base.dtb /pinctrl` | **列出子节点名** |
+| `fdtget -p base.dtb /lab-key` | **列出属性名** |
+| `fdtget -t x base.dtb /gpio@fe740000 phandle` | 读节点 phandle 数值 |
+
+> 数值属性不加 `-t x` 会被当字符串读，出现乱码——读 `reg`/`phandle`/`gpios` 一律加 `-t x`。
+
+#### 板上查看
+
+| 命令 | 作用 |
+|---|---|
+| `ls /proc/device-tree/` | 根节点下的子节点（目录=节点，文件=属性） |
+| `ls /proc/device-tree/lab-key/` | 某节点的属性列表 |
+| `cat /proc/device-tree/lab-key/compatible; echo` | 读字符串（**补 `echo`** 才有换行） |
+| `hexdump -C /proc/device-tree/lab-key/key-gpios` | 读数值属性（大端；12 字节 = 3 个 cell） |
+| `ls /proc/device-tree/pinctrl/ \| grep pcfg` | 看有哪些电气属性节点可用 |
+| `sudo cat /sys/kernel/debug/gpio` | **谁占了哪个 GPIO**（括号里就是占用者） |
+
+> 板上**没有** `dtc` / `fdtget`（野火镜像实测），要看详细内容得把 `.dtb` 拷到 PC 反编译。
+
+#### 内核侧构建
+
+| 命令 | 作用 |
+|---|---|
+| `make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- dtbs` | 编全部 dtb |
+| `make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- rockchip/rk3568-lubancat-2n-v3.dtb` | 只编一个 |
+| `make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- M=$PWD modules` | 编外部模块（不触发内核重编） |
+
+#### 五个常用组合
+
+**① 看 dtbo 里有什么**
+
+```bash
+dtc -I dtb -O dts lab_key.dtbo | head -40
+```
+
+重点看尾部有没有 `__fixups__`——有它才说明跨文件 label 被记录下来了。
+
+**② 验证 overlay 能否合并**
+
+```bash
+fdtoverlay -i base.dtb -o /dev/null lab_key.dtbo && echo OK
+```
+
+**③ 看合并后的结果**
+
+```bash
+fdtoverlay -i base.dtb -o merged.dtb lab_key.dtbo
+dtc -I dtb -O dts merged.dtb | grep -A8 'lab-key {'
+```
+
+**④ 对比“合并前 vs 合并后”**
+
+```bash
+dtc -I dtb -O dts base.dtb   > /tmp/base.dts
+dtc -I dtb -O dts merged.dtb > /tmp/merged.dts
+diff -u /tmp/base.dts /tmp/merged.dts
+```
+
+这个 diff 就是 overlay 实际改了什么，比在板上翻 `/proc/device-tree` 高效得多。
+
+**⑤ 确认主 dtb 支持 label 引用**
+
+```bash
+fdtget base.dtb /__symbols__ gpio1
+fdtget base.dtb /__symbols__ pinctrl
+fdtget base.dtb /__symbols__ pcfg_pull_none
+```
+
+三条都有路径输出，`target = <&xxx>` 才可用。
+
+#### 参数速查
+
+| 参数 | 命令 | 含义 |
+|---|---|---|
+| `-I dts` / `-I dtb` | dtc | 输入格式 |
+| `-O dtb` / `-O dts` | dtc | 输出格式 |
+| `-@` | dtc | 产物里保留 `__symbols__`（供后续 overlay 引用） |
+| `-o <file>` | dtc / fdtoverlay | 输出文件 |
+| `-i <base>` | fdtoverlay | 基础 dtb |
+| `-t x` | fdtget | 按十六进制读 |
+| `-l` / `-p` | fdtget | 列子节点 / 列属性 |
+| `-nostdinc` | cpp | 禁用系统头，避免误匹配宿主机同名头 |
+| `-undef` | cpp | 不预定义编译器内置宏 |
+| `-D__DTS__` | cpp | 内核 dts Makefile 的标准宏 |
+
+#### 五个坑
+
+| 坑 | 现象 | 原因 |
+|---|---|---|
+| 直接 `dtc` 编带 `#include` 的源文件 | `syntax error` | dtc 没有预处理器，必须先过 cpp |
+| `dtc` 不带 `-@` | 后续 overlay 报 `node label not found` | 产物没有 `__symbols__` |
+| `dtc` 不带 `-o` | 输出刷屏 | 默认写到 stdout |
+| 拿 `/boot/rk-kernel.dtb` 当 base 做 `fdtoverlay` | 失败或结果异常 | 那是软链接；先 `scp` 实体 `dtb/rk3568-lubancat-2n-v3.dtb` |
+| 用 `fdtput` 直接改板上 dtb | 可能不开机 | 破坏 FDT 结构；改 dtb 必须改 dts 重编 |
+
 ## 八、参考资料
 
 **野火官方（与本书版本严格对应，优先看）**
