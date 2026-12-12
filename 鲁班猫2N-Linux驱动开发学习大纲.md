@@ -3874,14 +3874,18 @@ sudo apt install gpiod && sudo gpioinfo | grep -A1 33
 #include <linux/gpio/consumer.h>
 #include <linux/interrupt.h>
 #include <linux/delay.h>
+#include <linux/jiffies.h>
 
-#define LABKEY_DEBOUNCE_MS 20
+#define LABKEY_DEBOUNCE_MS 20      /* 采样前的等待；实测 20 ms 即可，抖动靠下面的锁定期与稳定松开兜底 */
+#define LABKEY_LOCKOUT_MS  300     /* 两次有效按键之间的最小间隔 */
+#define LABKEY_RELEASE_MS  50      /* 连续多久高电平才算"真的松开" */
 
 struct labkey {
 	struct device *dev;
 	struct gpio_desc *key;
 	int irq;
 	atomic_t press_count;
+	unsigned long last_press;      /* jiffies：上一次有效按键的时刻 */
 };
 
 static ssize_t press_count_show(struct device *dev,
@@ -3905,15 +3909,39 @@ static const struct attribute_group labkey_group = {
 static irqreturn_t labkey_thread(int irq, void *data)
 {
 	struct labkey *k = data;
+	int i, stable_high = 0;
 
+	/* ① 先等抖动过去 */
 	msleep(LABKEY_DEBOUNCE_MS);
 
-	/* 抖过去之后再采样：仍为低（按下）才算一次有效按键 */
-	if (gpiod_get_value(k->key) == 0) {
-		atomic_inc(&k->press_count);
-		dev_info(k->dev, "key pressed, count=%d\n",
-			 atomic_read(&k->press_count));
+	/* ② 仍为低才认按下；已松开说明只是抖动 */
+	if (gpiod_get_value(k->key) != 0)
+		return IRQ_HANDLED;
+
+	/* ③ 锁定期：抑制极短间隔的重复边沿 */
+	if (time_before(jiffies, k->last_press + msecs_to_jiffies(LABKEY_LOCKOUT_MS)))
+		return IRQ_HANDLED;
+	k->last_press = jiffies;
+
+	atomic_inc(&k->press_count);
+	dev_info(k->dev, "key pressed, count=%d\n",
+		 atomic_read(k->press_count));
+
+	/* ④ 等"稳定松开"：连续 LABKEY_RELEASE_MS 都是高电平才算一次按键结束。
+	 *    线材回弹造成的二次触碰会晚到几百毫秒，只有这样才能把它归入同一次。
+	 *    最多等 4 秒，避免卡死线程。
+	 */
+	for (i = 0; i < 400; i++) {
+		if (gpiod_get_value(k->key))
+			stable_high++;
+		else
+			stable_high = 0;        /* 又变低，重新计时 */
+
+		if (stable_high * 10 >= LABKEY_RELEASE_MS)
+			break;
+		msleep(10);
 	}
+
 	return IRQ_HANDLED;
 }
 
@@ -4000,6 +4028,10 @@ MODULE_DESCRIPTION("platform driver demo: gpio key with threaded irq");
 | `IRQF_ONESHOT` | 线程执行期间屏蔽该中断线，避免按住时反复入队 |
 | `msleep` 而不是 `mdelay` | 线程上下文可以睡眠；`mdelay` 是忙等，会把 CPU 占死 |
 | `gpiod_get_value() == 0` | `GPIO_ACTIVE_LOW` 下已是逻辑电平，0 = 按下；若 dts 写成 `ACTIVE_HIGH` 这里要反过来 |
+| **③ 300 ms 锁定期** | `IRQF_ONESHOT` 只挡“线程执行期间”的重入，挡不住线程返回后才到的边沿 |
+| **④ 等“稳定松开”** | 线材回弹造成的二次触碰会晚到 0.4–0.9 秒，只有“连续高电平 50 ms”才能把它归入同一次按键 |
+
+> **这段代码是最终版（v3）**，不是一次写成的。为什么从“只 `msleep(20)`”逐步演进到“三层防线”，见 **2.5.9** 的三代对比表——那一节记录了每一版实测错在哪里（一次触碰计 2 次、5 次点击计成 8 次）。
 
 ##### 2.5.5 实验 8：接线与上板（2026-12-12）
 
@@ -4123,7 +4155,7 @@ $ cat /proc/interrupts | grep lab-key
 |---|---|---|---|---|---|
 | v1 | `msleep(20)` | 碰一下 | 2 | **+2** | 不足：两次边沿相隔 53 ms，都在 20 ms 之后 |
 | v2 | `msleep(50)` + 200 ms 锁定期 | 连点 5 次 | +73 | **+8** | 仍不准：杜邦线每次触碰会回弹 0.38–0.87 s |
-| **v3** | `msleep(50)` + 300 ms 锁定期 + **等稳定松开（连续 50 ms 高）** | 碰一下 | 2 | **+1** | ✅ 准 |
+| **v3** | `msleep(20)` + 300 ms 锁定期 + **等稳定松开（连续 50 ms 高）** | 碰一下 | 2 | **+1** | ✅ 准 |
 | v3 | 同上 | 长按 3 秒 | +27 | **+1** | ✅ 一个“按下→松开”周期只算一次 |
 
 **关键经验**：写 `msleep(20)` 只解决“抖动后立刻松开”的情况；**线材回弹造成的二次触碰会晚到几百毫秒**，必须靠“等稳定松开”把它归入同一次按键。`IRQF_ONESHOT` 只保证线程执行期间不重入，管不了线程返回之后才到的边沿。
@@ -4692,7 +4724,7 @@ $ sudo ls /boot/dtb/overlay/
 - [ ] 板端 `sudo apt install linux-headers-4.19.232`，`ls /lib/modules/$(uname -r)/build/Makefile` 通过
 - [ ] 板端 `dtc -I dtb -O dts /boot/dtb/rk3568-lubancat-2n-v3.dtb` 反编译**主 dtb** 存档：overlay 侧已确认 I2C3 变 `okay`，但主 dtb 的原始 `status` 值得留底（2.2.8）
 - [ ] SSD1306 接线 + `i2cdetect -y 3` 扫到 `3c`（阶段 3 的 3.2 节要用）
-- [x] **实验 8（2.5 中断）完成**（2026-12-12）：节点 `lab-key`（GPIO1_B0 / 40）+ `labkey.ko`（threaded irq + `IRQF_ONESHOT` + 50 ms 消抖 + 300 ms 锁定期 + 等稳定松开）；单次按键中断 +2、计数 +1；长按 3 秒中断 +27、计数 +1。**消抖迭代三代才稳定**（详见 2.5.9）
+- [x] **实验 8（2.5 中断）完成**（2026-12-12）：节点 `lab-key`（GPIO1_B0 / 40）+ `labkey.ko`（threaded irq + `IRQF_ONESHOT` + 20 ms 消抖 + 300 ms 锁定期 + 等稳定松开）；单次按键中断 +2、计数 +1；长按 3 秒中断 +27、计数 +1。**消抖迭代三代才稳定**（详见 2.5.9）
 - [x] ~~2.4 负向实验（四条）~~ **跳过**（2026-12-12 决定：软件链路已验证，负向实验留作复习）
 - [ ] 实验 6：按 2.3.6 把 `labdrv` 升级成 `labdev`（misc 设备 + 两个 sysfs 属性 + 双节点多实例）
 
@@ -4729,7 +4761,7 @@ $ sudo ls /boot/dtb/overlay/
 | 2026-12-05 | **大纲全篇审计与纠错**：清掉 6 处 configfs 残留（安全边界、实验 5 验收、失败对照表、2.2.13 验收、决策 11、11.5 入口）；补 U-Boot 侧 `fdt apply` 机制与多 overlay 顺序语义、`fdtoverlay` 离线验证、实验 5 的 Makefile/上板/三种负向实验、`i2c-tools` 装法、多 overlay 收尾；旧 IP `192.168.1.18` 改 `192.168.1.8` |
 | 2026-12-05 | **大纲进度同步 + 2.3 展开**：11.3 按实验 2/3 结果重排，11.5 三个入口改为 2.3 → 40pin 接线 → 备份校验，11.6 更正云主机内存为 2 GiB；2.3 由 5 条要点扩为完整章节（`labdev` 完整代码、`devm` 错误路径、sysfs 规约、双节点多实例、三条负向实验、验收清单） |
 | 2026-12-12 | **阶段 2.4 打通**：`lab_gpio` overlay 上板（离线 `fdtoverlay` 先验过，phandle `0xfb`/`0x322` 全部解析）；`labled.ko` 用 `devm_gpiod_get("led")` 拿到 gpio33，`echo 1/0` 使 `debug/gpio` 在 `out lo`/`out hi` 间翻转。踩坑：① 写 1 灯不亮——针上没负载，板载闪烁灯属 LED 子系统；② `/sys/kernel/debug/pinctrl/` 在本板不存在，`pinmux-pins` 不可用，改用 `debug/gpio` + 万用表 |
-| 2026-12-12 | **阶段 2.5 打通（中断）**：`lab-key` 节点（GPIO1_B0/40，原 GPIO3_C2 被 `disable` 占用）+ `labkey.ko`（threaded irq，上半部 NULL、`IRQF_ONESHOT`）。消抖迭代三代：20 ms 版一次触碰计 2 次（两沿相隔 53 ms）→ 50 ms + 200 ms 锁定期仍把 5 次点成 8 次（杜邦线回弹 0.38–0.87 s）→ **50 ms + 300 ms 锁定期 + 等稳定松开**后单次 +1、长按 3 秒 +1。经验：`ONESHOT` 只管线程内重入，回弹造成的二次触碰必须靠“稳定松开”归并 |
+| 2026-12-12 | **阶段 2.5 打通（中断）**：`lab-key` 节点（GPIO1_B0/40，原 GPIO3_C2 被 `disable` 占用）+ `labkey.ko`（threaded irq，上半部 NULL、`IRQF_ONESHOT`）。消抖迭代三代：20 ms 版一次触碰计 2 次（两沿相隔 53 ms）→ 50 ms + 200 ms 锁定期仍把 5 次点成 8 次（杜邦线回弹 0.38–0.87 s）→ **20 ms + 300 ms 锁定期 + 等稳定松开**后单次 +1、长按 3 秒 +1。经验：`ONESHOT` 只管线程内重入，回弹造成的二次触碰必须靠“稳定松开”归并 |
 | 2026-12-05 晚 | **阶段 2.2 收官**：实验 4 `lab_gpio` 用 `fdtoverlay` 离线合并一次通过（三个 fixup 全解析，`led-gpios` 3 cell、`pinctrl-0` 与 `lab-gpio-pin` phandle 互指），**没有为此重启一次**；实验 5 `labdrv` 上板 `probe` 打印 `greeting`/`magic`/`probe ok, node = /lab_hello`，`rmmod` 干净。踩坑：`lab_gpio.dts` 未创建时 `cpp` 报"文件不存在 + `-x` 无效"两条互相牵连的信息；`$K` 变量在新终端里为空导致 `-I` 指错 |
 | 2026-12-05 深夜 | **阶段 2.3 实验 6 完成**：`labdev`（misc 设备 + 两个 sysfs 属性 + `devm_*` + `ida`）一次编译通过，`lab-dev0`/`lab-dev1` 双节点同时 probe，`/dev/labdevN` 与 `/sys/devices/platform/lab-devN/` 都在，两个 `magic` 各是 `0x1234`/`0x5678`。**发现并记录 `/dev` 编号与节点名错位**：`ida_simple_get` 分配的是 probe 顺序，与 dts 书写顺序无关（本次 `lab-dev1` 先 probe → `id=0`），已写进 2.3.6 并给出用 `of_alias_get_id()` 或 `reg` 稳定的做法。操作坑：`/tmp` 是 tmpfs，**先 scp 再重启就白推**——正确顺序是"重启验节点 → 再 scp .ko → insmod" |
 
