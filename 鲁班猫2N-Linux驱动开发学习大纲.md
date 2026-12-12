@@ -4176,11 +4176,381 @@ $ cat /proc/interrupts | grep lab-key
 
 #### 步骤 2.6 阻塞 / poll / 异步通知（3 天）
 
-- 等待队列：`wait_event_interruptible()` + `wake_up_interruptible()`
-- `poll()`：`poll_wait()` + 返回 `EPOLLIN`，实现"有按键才返回"
-- `fasync` + `kill_fasync()`：信号通知用户态（对应教材"异步通知"章）
+> **实验 9 开始：2026-12-12**（把按键变成"用户态可阻塞等待的事件"。）
 
-**验收物**：按键驱动 —— dts 描述按键（gpio + 中断 + 消抖定时器），`poll` 阻塞读，`/sys/class/.../press_count` 统计次数，`evtest` 之外另写一个 20 行 C 测试程序。
+**目标**：2.5 的按键已经能产生中断、能计数，但用户态只能靠 `cat` 轮询 sysfs。本节把按键做成字符设备，让用户态能 **阻塞读**、能 **`poll()` 等待**、能 **收到信号**——这是"驱动向应用通知事件"的三种标准姿势，也是 input 子系统之前必须理解的底层机制。
+
+**与 2.5 的关系**：`labkey` 的 GPIO、中断、消抖、计数**全部保留**，本节只是在它上面加一个字符设备接口。改完的驱动同时具备两套入口：sysfs（查计数）和 `/dev`（等事件）。
+
+##### 2.6.1 本节交付物
+
+| # | 产物 | 判据 |
+|---|---|---|
+| 1 | `/dev/labkey` 字符设备 | `ls -l /dev/labkey` 存在 |
+| 2 | 阻塞读 | `cat /dev/labkey` 会**卡住**，按键后打印一行 |
+| 3 | `poll` 支持 | 自写测试程序 `poll()` 阻塞，按下立刻返回 |
+| 4 | 异步通知 | `fcntl` 设 `FASYNC` 后，按键触发 `SIGIO` |
+| 5 | 一个 20 行左右的 C 测试程序 | 见 2.6.5 |
+
+##### 2.6.2 四种"等事件"的方式，先分清
+
+| 方式 | 用户态写法 | CPU 开销 | 实时性 | 本驱动支持 |
+|---|---|---|---|---|
+| **轮询** | `while(1) read()` + `sleep` | 高（空转或定时唤醒） | 差（取决于间隔） | 一直可以（读 sysfs） |
+| **阻塞读** | `read()` 不返回直到有数据 | 极低（进程睡眠） | 好 | ✅ `O_RDONLY` 打开时默认阻塞 |
+| **poll/select** | `poll()` 同时等多个 fd | 极低 | 好 | ✅ 本节实现 |
+| **异步信号** | `fcntl(F_SETOWN)` + `FASYNC`，处理 `SIGIO` | 极低 | 最好（事件驱动） | ✅ 本节实现 |
+
+> 真实应用里 `poll` 最常用（能同时等键盘、串口、socket）；信号方式在"驱动主动通知"场景更自然；阻塞读最简单但只能等一个设备。
+
+##### 2.6.3 核心机制：等待队列
+
+驱动侧的套路只有四步：
+
+```c
+/* 1. 定义队列（在设备结构里） */
+wait_queue_head_t wq;
+
+/* 2. 初始化（probe 里） */
+init_waitqueue_head(&k->wq);
+
+/* 3. 有事件时唤醒（中断线程里） */
+atomic_inc(&k->event_seq);
+wake_up_interruptible(&k->wq);
+
+/* 4. 没事件时睡在这条队列上（read 里） */
+wait_event_interruptible(k->wq, 条件为真);
+```
+
+**两个必须理解的细节**：
+
+1. **`wait_event_interruptible` 的第二个参数是"条件"**，不是一个"标志位"。内核会在睡眠前后各检查一次，避免"检查完条件、还没睡下去时事件来了"这个竞态（唤醒丢失）。
+2. **要区分"事件序号"而不是布尔量**。如果只用一个 `bool has_event`，用户连续按键 3 次、应用只读一次，就会丢 2 次。用递增的 `event_seq` + 已读 `read_seq`，才能保证"每按一次至少读到一次"。
+
+```c
+/* 驱动里维护两个序号 */
+atomic_t event_seq;   /* 每按一次 +1 */
+atomic_t read_seq;    /* 用户读到第几次 */
+
+/* 有事件 = 序号不相等 */
+atomic_read(&k->event_seq) != atomic_read(&k->read_seq)
+```
+
+##### 2.6.4 驱动改造：在 `labkey` 上加字符设备
+
+**① 结构体与头文件**
+
+```c
+#include <linux/miscdevice.h>
+#include <linux/fs.h>
+#include <linux/uaccess.h>
+#include <linux/wait.h>
+#include <linux/poll.h>
+#include <linux/signal.h>
+
+struct labkey {
+	struct device *dev;
+	struct gpio_desc *key;
+	int irq;
+	atomic_t press_count;
+	unsigned long last_press;
+
+	/* 2.6 新增 */
+	struct miscdevice mdev;
+	wait_queue_head_t wq;
+	atomic_t event_seq;
+	atomic_t read_seq;
+	struct fasync_struct *fasync;
+};
+```
+
+**② open / read / poll / fasync / release**
+
+```c
+#define LABKEY_POLL_TIMEOUT_NOTE 0	/* 仅占位，避免忘记 poll 的语义 */
+
+static int labkey_open(struct inode *inode, struct file *fp)
+{
+	struct labkey *k = container_of(fp->private_data, struct labkey, mdev);
+
+	/* 打开时把"已读序号"对齐到当前事件，避免立刻返回旧事件 */
+	atomic_set(&k->read_seq, atomic_read(&k->event_seq));
+	return 0;
+}
+
+static bool labkey_has_event(struct labkey *k)
+{
+	return atomic_read(&k->event_seq) != atomic_read(&k->read_seq);
+}
+
+static ssize_t labkey_read(struct file *fp, char __user *buf,
+			   size_t len, loff_t *off)
+{
+	struct labkey *k = container_of(fp->private_data, struct labkey, mdev);
+	char out[32];
+	unsigned int seq;
+	int n;
+
+	if (len < 2)
+		return -EINVAL;
+
+	/* 非阻塞：没事件立刻返回 EAGAIN */
+	if (fp->f_flags & O_NONBLOCK) {
+		if (!labkey_has_event(k))
+			return -EAGAIN;
+	} else {
+		/* 阻塞：睡在等待队列上，条件由内核在唤醒前后各查一次 */
+		if (wait_event_interruptible(k->wq, labkey_has_event(k)))
+			return -ERESTARTSYS;   /* 被信号打断 */
+	}
+
+	seq = atomic_read(&k->event_seq);
+	atomic_set(&k->read_seq, seq);
+
+	n = scnprintf(out, sizeof(out), "count=%u\n", seq);
+	if ((size_t)n > len)
+		n = len;
+	if (copy_to_user(buf, out, n))
+		return -EFAULT;
+
+	return n;
+}
+
+static __poll_t labkey_poll(struct file *fp, poll_table *wait)
+{
+	struct labkey *k = container_of(fp->private_data, struct labkey, mdev);
+	__poll_t mask = 0;
+
+	poll_wait(fp, &k->wq, wait);
+
+	if (labkey_has_event(k))
+		mask |= EPOLLIN | EPOLLRDNORM;
+
+	return mask;
+}
+
+static int labkey_fasync(int fd, struct file *fp, int on)
+{
+	struct labkey *k = container_of(fp->private_data, struct labkey, mdev);
+
+	return fasync_helper(fd, fp, on, &k->fasync);
+}
+
+static int labkey_release(struct inode *inode, struct file *fp)
+{
+	return labkey_fasync(-1, fp, 0);   /* 清理 fasync 链表，别漏 */
+}
+
+static const struct file_operations labkey_fops = {
+	.owner   = THIS_MODULE,
+	.open    = labkey_open,
+	.read    = labkey_read,
+	.poll    = labkey_poll,
+	.fasync  = labkey_fasync,
+	.release = labkey_release,
+	.llseek  = no_llseek,
+};
+```
+
+**③ 中断线程里"发通知"**
+
+在 2.5 的 `labkey_thread()` 计数之后，加三行：
+
+```c
+	atomic_inc(&k->press_count);
+	dev_info(k->dev, "key pressed, count=%d\n",
+		 atomic_read(&k->press_count));
+
+	/* 2.6 新增：通知所有等待者 */
+	atomic_inc(&k->event_seq);
+	wake_up_interruptible(&k->wq);          /* 叫醒 read/poll */
+	kill_fasync(&k->fasync, SIGIO, POLL_IN); /* 通知 FASYNC 用户 */
+```
+
+**④ probe / remove**
+
+```c
+	/* probe 里 */
+	init_waitqueue_head(&k->wq);
+	atomic_set(&k->event_seq, 0);
+	atomic_set(&k->read_seq, 0);
+
+	k->mdev.minor = MISC_DYNAMIC_MINOR;
+	k->mdev.name  = "labkey";
+	k->mdev.fops  = &labkey_fops;
+	k->mdev.mode  = 0666;
+
+	ret = misc_register(&k->mdev);
+	if (ret) {
+		dev_err(dev, "misc_register failed: %d\n", ret);
+		return ret;
+	}
+
+	/* remove / probe 失败路径里 */
+	misc_deregister(&k->mdev);
+```
+
+> `misc_register` 要在 `devm_device_add_group` **之前或之后**都行，但失败时要 `misc_deregister`，别漏。
+
+##### 2.6.5 用户态测试程序（板端 `gcc` 直接编）
+
+**① `poll` 版（推荐先测这个）**
+
+```c
+/* test_poll.c — 阻塞在 poll 上，按一次键打印一行 */
+#include <stdio.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <poll.h>
+
+int main(void)
+{
+	int fd = open("/dev/labkey", O_RDONLY);
+	struct pollfd pfd = { .fd = fd, .events = POLLIN };
+	char buf[32];
+
+	if (fd < 0) { perror("open"); return 1; }
+
+	for (;;) {
+		int ret = poll(&pfd, 1, 5000);      /* 5 秒超时 */
+
+		if (ret < 0) { perror("poll"); break; }
+		if (ret == 0) { printf("[timeout] 5 秒无事件\n"); continue; }
+
+		int n = read(fd, buf, sizeof(buf) - 1);
+		if (n > 0) { buf[n] = 0; printf("[event] %s", buf); }
+	}
+	close(fd);
+	return 0;
+}
+```
+
+**② 信号版（验证 `fasync`）**
+
+```c
+/* test_sigio.c — 收到 SIGIO 才去读 */
+#include <stdio.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <signal.h>
+
+static int fd;
+
+static void on_sigio(int sig)
+{
+	char buf[32];
+	int n = read(fd, buf, sizeof(buf) - 1);
+
+	if (n > 0) { buf[n] = 0; printf("[SIGIO] %s", buf); }
+}
+
+int main(void)
+{
+	fd = open("/dev/labkey", O_RDONLY);
+	if (fd < 0) { perror("open"); return 1; }
+
+	signal(SIGIO, on_sigio);
+	fcntl(fd, F_SETOWN, getpid());            /* 信号发给本进程 */
+	int flags = fcntl(fd, F_GETFL);
+	fcntl(fd, F_SETFL, flags | O_ASYNC);      /* 打开异步通知 */
+
+	printf("waiting SIGIO...\n");
+	for (;;) pause();
+}
+```
+
+板端编译：
+
+```bash
+gcc -O2 -o test_poll  test_poll.c
+gcc -O2 -o test_sigio test_sigio.c
+```
+
+##### 2.6.6 实验 9：编译、上板、测试（2026-12-12）
+
+**① 改驱动、编译**
+
+```bash
+cd ~/lubancat-repo/code/my_drivers/07_labkey
+make
+scp labkey.ko cat@192.168.1.8:/home/cat/lab/
+```
+
+**② 板上重载**
+
+```bash
+sudo rmmod labkey 2>/dev/null
+sudo dmesg -C
+sudo insmod /home/cat/lab/labkey.ko
+dmesg | tail -2
+ls -l /dev/labkey
+```
+
+期望：`probe ok: gpio40 irq=N`，且 `/dev/labkey` 存在、权限 `crw-rw-rw-`。
+
+**③ 三个测试**
+
+```bash
+# 测试 1：阻塞读（会卡住，按一次键才返回一行，Ctrl+C 退出）
+sudo cat /dev/labkey
+
+# 测试 2：poll（另开一个终端，按一次键打印一行）
+./test_poll
+
+# 测试 3：异步信号
+./test_sigio
+```
+
+**④ 非阻塞行为**
+
+```bash
+# 无按键时立刻返回 EAGAIN（不会卡住）
+python3 - <<'EOF'
+import os, errno
+fd = os.open("/dev/labkey", os.O_RDONLY | os.O_NONBLOCK)
+try:
+    os.read(fd, 32)
+except OSError as e:
+    print("errno:", errno.errorcode[e.errno])   # 期望 EAGAIN
+EOF
+```
+
+##### 2.6.7 四个观察实验
+
+| # | 操作 | 预期 | 说明 |
+|---|---|---|---|
+| ① | 打开 `test_poll` 后不按键 | 每 5 秒打印 `[timeout]` | 超时正确返回，CPU 不空转 |
+| ② | 按住键 3 秒 | 只打印一行 | 2.5 的消抖逻辑仍然生效 |
+| ③ | 不打开任何进程，连按 5 次，再 `cat /dev/labkey` | 只读到**当前** `count=N`，不是 5 行 | `open` 时把 `read_seq` 对齐到当前事件——**事件不排队**，这是本实现的语义选择 |
+| ④ | `test_sigio` 里按 Ctrl+C，再 `ps` | 进程退出、无残留 | `release` 里 `fasync(-1, ...)` 清理正确 |
+
+> ③ 是设计取舍：本驱动只保证"有新事件能叫醒你"，不保证"每个事件都排队送达"。真实设备（如 input 子系统）会用环形缓冲区保存每个事件；要做到那样，得在结构里加 `kfifo`。
+
+##### 2.6.8 常见报错
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| `cat /dev/labkey` 立刻返回、不阻塞 | `read` 里没写 `wait_event_interruptible` | 检查阻塞分支 |
+| `poll` 永远超时，但按键有 `dmesg` | 中断线程里忘了 `wake_up_interruptible` | 补上，且要在 `event_seq++` 之后 |
+| `poll` 立刻返回但不按键 | `open` 里没对齐 `read_seq` | 按 2.6.4 ② 的 `open` 实现 |
+| `read` 返回 `-EAGAIN` 但你以为是 bug | 用了 `O_NONBLOCK` 且无事件 | 正常行为 |
+| 程序收到 SIGIO 但 `read` 返回 `-EAGAIN` | 信号到达时事件已被别的 fd 读走 | 单进程单 fd 场景不会出现；多进程要加锁 |
+| `misc_register failed: -16` | `/dev/labkey` 名字被占 | 确认没有残留模块 |
+| 卸载后 `dmesg` 报 `BUG: ... fasync` | `release` 里漏了 `fasync(-1, ...)` | 按 2.6.4 ② 补 |
+
+##### 2.6.9 验收（全过算阶段 2 结束）
+
+- [ ] `/dev/labkey` 存在，`cat` 会阻塞，按键后打印 `count=N`
+- [ ] `test_poll` 能阻塞等待，按键立刻返回，5 秒无事件打印 timeout
+- [ ] `test_sigio` 收到 `SIGIO` 后读出一行
+- [ ] `O_NONBLOCK` 下无事件时返回 `EAGAIN`
+- [ ] 按住 3 秒只产生一次事件（2.5 的消抖仍然有效）
+- [ ] 能说清 `wait_event_interruptible` 的条件参数为什么能避免"唤醒丢失"
+- [ ] 能说清 `event_seq` / `read_seq` 两个序号的作用
+
+##### 2.6.10 与阶段 3 的衔接
+
+到这里，"中断 → 消抖 → 等待队列 → poll/信号"这条链就走完了。阶段 3 的 **3.1 input 子系统** 本质上是把这套东西标准化：内核帮你做 `event_seq` 排队（`kfifo`）、帮你做 `poll`、把事件按 `EV_KEY`/`EV_SYN` 编码，用户态用 `evtest` 就能看。**先自己实现一遍，再看 input 子系统，才知道它替你做了什么。**
 
 ---
 
@@ -4725,6 +5095,7 @@ $ sudo ls /boot/dtb/overlay/
 - [ ] 板端 `dtc -I dtb -O dts /boot/dtb/rk3568-lubancat-2n-v3.dtb` 反编译**主 dtb** 存档：overlay 侧已确认 I2C3 变 `okay`，但主 dtb 的原始 `status` 值得留底（2.2.8）
 - [ ] SSD1306 接线 + `i2cdetect -y 3` 扫到 `3c`（阶段 3 的 3.2 节要用）
 - [x] **实验 8（2.5 中断）完成**（2026-12-12）：节点 `lab-key`（GPIO1_B0 / 40）+ `labkey.ko`（threaded irq + `IRQF_ONESHOT` + 20 ms 消抖 + 300 ms 锁定期 + 等稳定松开）；单次按键中断 +2、计数 +1；长按 3 秒中断 +27、计数 +1。**消抖迭代三代才稳定**（详见 2.5.9）
+- [ ] **实验 9（2.6 poll/异步通知）进行中**：开始日期 **2026-12-12**，在 `labkey` 上加 `/dev/labkey`（等待队列 + `poll` + `fasync`）
 - [x] ~~2.4 负向实验（四条）~~ **跳过**（2026-12-12 决定：软件链路已验证，负向实验留作复习）
 - [ ] 实验 6：按 2.3.6 把 `labdrv` 升级成 `labdev`（misc 设备 + 两个 sysfs 属性 + 双节点多实例）
 
