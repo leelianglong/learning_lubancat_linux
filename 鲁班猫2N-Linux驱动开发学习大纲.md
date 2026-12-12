@@ -3216,6 +3216,58 @@ if (of_property_read_u32(dev->of_node, "reg", &lab->id))
 2. **`pinctrl-0` 是 phandle 列表**，可以写多个 pin group：`pinctrl-0 = <&led_pin &btn_pin>;`。
 3. **`target = <&pinctrl>` 依赖主 dtb 的 `__symbols__`**（见 2.2.9 ②）。若主 dtb 没符号表，改成 `target-path = "/pinctrl"`，并把 `&pcfg_pull_none` 换成数值 phandle。
 
+**这些定义哪些已经存在、哪些要你自己写**（最容易搞混的一点）
+
+设备树是分层的：`rk3568.dtsi`（SoC）→ `rk3568-lubancat-2n-v2.dts`（板级）→ `...-v3.dts`（V3 差异）。所以"写 pinctrl"并不是让你从零写一整块，而是**往已有容器里加一个新引脚组**。
+
+| 内容 | 在哪 | 要不要写 |
+|---|---|---|
+| `pinctrl: pinctrl { }` 控制器节点 | `rk3568.dtsi` | ❌ 已有 |
+| `pcfg_pull_none` / `pcfg_pull_up` 等电气属性节点 | `rk3568.dtsi` | ❌ 已有，直接 `&` 引用 |
+| 各引脚的复用功能编号（`RK_FUNC_GPIO` 等） | `rk3568-pinctrl.dtsi` | ❌ 已有 |
+| 板载外设的引脚组（uart、i2c、`sata_pwr_en`…） | `rk3568-lubancat-2n-v2.dts` 的 `&pinctrl` 块 | ❌ 已有，**别重复定义** |
+| **`lab_led_pin` 引脚组** | 不存在 | ✅ **自己写** |
+| **`lab_led` 设备节点** | 不存在 | ✅ **自己写** |
+
+换句话说，你新增的只有这两个节点，其余全是"引用现成的"：
+
+```dts
+&pinctrl {                          /* 容器已存在，只是往里加子节点 */
+	lab_led_pin: lab-led-pin {      /* ← 新增：引脚组 */
+		rockchip,pins = <1 RK_PA1 RK_FUNC_GPIO &pcfg_pull_none>;
+	};
+};
+
+lab_led {                           /* ← 新增：设备节点 */
+	compatible = "lubancat,lab-led";
+	led-gpios = <&gpio1 1 GPIO_ACTIVE_HIGH>;
+	pinctrl-0 = <&lab_led_pin>;     /* 引用上面新加的组 */
+};
+```
+
+**确认哪些已存在**（源码 + 板上双查）：
+
+```bash
+# ① pcfg_pull_none 的定义位置
+grep -rn "pcfg_pull_none:" arch/arm64/boot/dts/rockchip/rk3568.dtsi | head
+
+# ② 板级 dts 里已有的 &pinctrl 块（会看到 sata_pwr_en 之类）
+grep -n "&pinctrl" arch/arm64/boot/dts/rockchip/rk3568-lubancat-2n-v3.dts
+
+# ③ 板上：pcfg 节点在树里以 /pinctrl/pcfg-pull-none 形式存在
+ls /proc/device-tree/pinctrl/ | head -20
+
+# ④ 它是否进了符号表（overlay 能用 &pcfg_pull_none 的前提）
+fdtget /boot/dtb/rk3568-lubancat-2n-v3.dtb /__symbols__ pcfg_pull_none
+```
+
+**两个必须注意的点**：
+
+1. **不要动 v2 / v3 的主 dts**。里面那些 `&pinctrl { sata_pwr_en { ... } }` 是板厂写的，改错就是不开机；自己的东西一律放 overlay（见 2.2.9 的安全边界）。
+2. **label 不能重名**。`lab_led_pin` 若与树里已有 label 冲突，`dtc` 直接报 `duplicate label`；自己写的统一用 `lab_` 前缀，一眼可辨。
+
+> **v2 与 v3 的覆盖关系**：`v3.dts` 先 `#include "rk3568-lubancat-2n-v2.dts"`，再覆盖几处引脚（2.2.7a 逐行解读过）。所以查"某个脚现在被谁用"时**以 v3 为准，同时看 v2 有没有被覆盖**——两个文件对同一节点路径各写一次时，后加载的 v3 生效。
+
 ##### 2.4.4 驱动：gpiod 五件套
 
 ```c
