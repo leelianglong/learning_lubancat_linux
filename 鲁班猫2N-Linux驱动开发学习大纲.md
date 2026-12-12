@@ -2039,6 +2039,66 @@ fdtget base.dtb /__symbols__ gpio1     # 输出 /gpio@fe740000 才有符号表
 这条表就是"为什么调 overlay 要先离线合并"的答案：**把合并期的静默错误，提前到编译期暴露**。
 
 
+**全景：一次 overlay 从源文件到生效，走哪几步**
+
+overlay 的工作流里有**两条线**，最常见的一个误解是把它们混成一条——以为 `merged.dtb` 要传到板上。实际是：
+
+```text
+线 A：必须路径（决定能否生效）
+
+  ~/lubancat-repo/code/dts/lab_gpio.dts        ← 只写"差异"，不进内核树
+          │ make（cpp 预处理 + dtc 编译）
+          ▼
+     lab_gpio.dtbo                              ← 几十 KB 的补丁
+          │ scp
+          ▼
+  板上 /boot/dtb/overlay/lab_gpio.dtbo
+          │ uEnv 加一行 dtoverlay=/dtb/overlay/lab_gpio.dtbo
+          │ reboot
+          ▼
+  U-Boot：读 uEnv → 把 dtbo 合并进内存中的 dtb → 启动内核
+          ▼
+  内核看到合并后的树 → /proc/device-tree/lab_gpio
+```
+
+```text
+线 B：可选路径（只是"预演"，为了少重启）
+
+  板上 /boot/dtb/rk3568-lubancat-2n-v3.dtb
+          │ scp 一份副本（板上原文件不动）
+          ▼
+     PC 上的 base.dtb
+          │ fdtoverlay -i base.dtb -o merged.dtb lab_gpio.dtbo
+          ▼
+     merged.dtb   ← 只在 PC 上 dtc 反编译检查，不上板
+```
+
+| 步骤 | 在哪做 | 产物 | 要传到板上吗 |
+|---|---|---|---|
+| 写 overlay 源 | PC：`code/dts/*.dts` | `.dts` | ❌ |
+| 编译 | PC：`make` | `.dtbo` | ✅ 这个才是要传的 |
+| 离线合并验证 | PC：`fdtoverlay` | `merged.dtb` | ❌ 只用于检查 |
+| 放到板上 | 板上：`/boot/dtb/overlay/` | — | — |
+| 登记到启动配置 | 板上：`uEnv.txt` 的 `dtoverlay=` | — | — |
+| 真正合并 | **U-Boot，开机时，在内存里** | 内存中的 FDT | — |
+
+**三件"其实没有发生"的事**
+
+| 容易误解 | 实际情况 |
+|---|---|
+| "我改了主 dts" | ❌ `rk3568-lubancat-2n-v3.dts` 一个字节都没动 |
+| "板上的 dtb 被替换了" | ❌ `/boot/dtb/rk3568-lubancat-2n-v3.dtb` 没变；U-Boot 每次启动在**内存里**合并 |
+| "merged.dtb 传到板上了" | ❌ 它只在 PC 上做验证，板子根本不需要它 |
+
+> **一句话**：你只负责两件事——**写差异（dtbo）** 和 **告诉 U-Boot 加载它（uEnv）**。合并是开机那一刻在内存里发生的；`fdtoverlay` 只是你在 PC 上把那次合并"预演"一遍，好把 label 找不到这类错误提前暴露。
+
+**为什么 overlay 源文件放在仓库里，而不是内核树里**
+
+| 目录 | 内容 | 理由 |
+|---|---|---|
+| `kernel/arch/arm64/boot/dts/rockchip/` | 主 dts、dtsi | 内核源码；改了会被 `git pull` 覆盖，编错还可能导致不开机 |
+| `code/dts/`（仓库） | 自己的 overlay 源文件 | 进 git、可回滚、与内核树解耦；换内核版本时补丁还在 |
+
 **最小可用的 overlay 模板**（放 `overlay/` 下，并在该目录 `Makefile` 的 `dtbo-$(CONFIG_CPU_RK3568) += \` 列表里登记文件名，否则 `make dtbs` 不会编它）：
 
 ```dts
