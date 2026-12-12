@@ -4756,3 +4756,151 @@ docker exec -it kbuild free -h
 # 触发重编内核（只有改配置/改内核源码/更新分支时才需要）
 docker exec -it kbuild bash -lc 'cd /work/lubancat-driver/kernel && make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j2 2>&1 | tee build.log'
 ```
+
+### 12.11 内核树本地 git 化（只看 diff / 一键还原，不推 GitHub）
+
+**为什么单独给内核树建仓**：内核目录是从 `kernel-src.tgz` 解压的快照，**没有 `.git`**，所以 `git diff` / `git checkout -- <文件>` 都用不了。改坏一个 dts 只能整个从 tar 里重取。给它建一个**纯本地仓**，这两个能力就有了。
+
+**三条边界，先划清**：
+
+1. **不建 remote、不 push**——内核 1.3 GB 源码 + 构建产物，GitHub 根本收不下（单仓 1 GB、单文件 100 MB），而且这是上游代码，没有推的意义；
+2. **和 `lubancat-repo` 是两个独立仓**——后者的 `.gitignore` 里有 `kernel/`，永远收不到内核树；
+3. **`.git` 只是本机的“撤销键”**，删掉它对内核本身毫无影响。
+
+#### 步骤
+
+**① 确认空间和 git 版本**
+
+```bash
+df -h ~                    # 至少留 2 GB：.git 大约 300–600 MB
+git --version              # ≥ 2.28 才有 init -b
+```
+
+**② 进内核树初始化**
+
+```bash
+cd ~/lubancat/kernel
+git init -b main
+```
+
+**③ 排除构建产物（关键，先做再 add）**
+
+用 `.git/info/exclude` 而不是 `.gitignore`——**不会在源码树里多出一个文件**，内核目录看起来仍和上游一致：
+
+```bash
+cat > .git/info/exclude <<'EOF'
+# 编译产物
+*.o
+*.ko
+*.a
+*.cmd
+*.mod
+*.mod.c
+*.symvers
+*.order
+*.dtb
+*.dtbo
+*.log
+vmlinux
+vmlinux.o
+System.map
+built-in.a
+.tmp_versions/
+*.tmp
+*.rej
+*.orig
+
+# 配置与生成目录
+.config
+.config.old
+.version
+include/config/
+include/generated/
+arch/*/include/generated/
+
+# 索引类（如果跑过 tags/cscope）
+tags
+TAGS
+cscope.out
+GTAGS
+GRTAGS
+GPATH
+EOF
+```
+
+| 排除项 | 为什么 |
+|---|---|
+| `*.o` `*.ko` `*.cmd` `built-in.a` | 编译一次就产生几万个，进仓会让初始提交从 2 分钟变成十几分钟 |
+| `vmlinux` `System.map` | 单个文件就几十 MB |
+| `include/generated/` `arch/*/include/generated/` | `autoconf.h` 等编译时生成，随 `.config` 变化 |
+| `.config` | 本机配置，换 defconfig 就变，不算是“源码改动” |
+| `tags` `cscope.out` | 你 2.2 里生成的那个 1 GB `tags`，绝对不能进仓 |
+
+**④ 首次提交**
+
+```bash
+git add -A
+git commit -m "baseline: kernel-src.tgz 原始快照（4.19.232）"
+```
+
+预期：
+
+| 项 | 值 |
+|---|---|
+| 耗时 | 1–3 分钟（约 7 万个文件） |
+| `.git` 体积 | 300–600 MB |
+| 提交后 `git status` | `nothing to commit, working tree clean` |
+
+**⑤ 验证**
+
+```bash
+git status                       # 干净
+git log --oneline                # 一条 baseline
+git count-objects -vH            # size-pack 看实际占用
+du -sh .git
+```
+
+#### 日常怎么用（三条命令）
+
+```bash
+# ① 我改了哪些内核文件
+git status --short
+
+# ② 具体改了什么（最常用）
+git diff
+git diff arch/arm64/boot/dts/rockchip/rk3568-lubancat-2n-v3.dts
+
+# ③ 改坏了，恢复到 baseline
+git checkout -- arch/arm64/boot/dts/rockchip/rk3568-lubancat-2n-v3.dts
+
+# 想临时收起来又不想丢：stash
+git stash            # 收起改动
+git stash pop        # 拿回来
+```
+
+> 如果在内核树里做了**多次**实验性修改，可以额外提交几个“检查点”：
+>
+> ```bash
+> git add -A && git commit -m "wip: 试了把 sata_pwr_en 改成 GPIO0_D3"
+> git checkout <commit> -- <文件>     # 回到某个检查点的版本
+> ```
+>
+> 这些提交只在本机，不影响 `lubancat-repo`，也不会被推走。
+
+#### 三个坑
+
+| 坑 | 后果 | 避免 |
+|---|---|---|
+| 先 `git add -A` 再写 exclude | 产物进了初始提交，`.git` 直接上 GB | **顺序固定：init → 写 exclude → add** |
+| 编译后又 `git add -A` 提交 | 同上，且 `git status` 里冒出上万个 `??` | 提交前先 `git status --short \| wc -l`，数量异常就检查 exclude |
+| VS Code 监听 `.git` | `.git/objects` 几万个文件，`inotify` 上限被打爆、编辑器卡顿 | 工作区设置加 `"files.watcherExclude": {"**/.git/**": true}` |
+
+#### 和 `lubancat-repo` 的分工
+
+| 仓库 | 位置 | 内容 | 远端 |
+|---|---|---|---|
+| `lubancat-repo` | `~/lubancat-repo` | 自己的驱动、overlay、文档 | **GitHub**（要 push） |
+| 内核仓（本节） | `~/lubancat/kernel` | 上游内核 + 你本地的临时改动 | **无**（纯本地） |
+
+两个仓互不可见：在 `~/lubancat/kernel` 里 `git status` 只关乎内核，在 `~/lubancat-repo` 里 `git status` 只关乎你的代码。
+
