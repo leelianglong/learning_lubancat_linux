@@ -3582,6 +3582,18 @@ cat /sys/devices/platform/lab-led/led        # 回读当前电平
 
 **验收动作**：写 1 时 LED 亮、写 0 时灭，`cat` 回读与之一致。
 
+> **写 1 灯不亮怎么判断（2026-12-12 实测）**：先看电平有没有真的翻转，别看灯。
+>
+> ```bash
+> echo 1 | sudo tee /sys/devices/platform/lab_gpio/led
+> sudo cat /sys/kernel/debug/gpio | grep gpio-33
+> # gpio-33  (          |led                 ) out hi   ← 变成 out hi 就说明软件成功
+> ```
+>
+> 显示 `out hi` 但灯不亮 → **那根针上没接负载**，不是驱动问题。板子上周期闪烁的灯属于内核 LED 子系统（`/sys/class/leds/`），与这个 GPIO 无关，也不要去抢（`gpiod_get` 会返回 `-EBUSY`）。
+>
+> 要物理验证只有两条：接一颗 LED（1 kΩ 串到 GND），或用万用表量——写 1 应 3.3 V、写 0 应 0 V。
+
 ##### 2.4.8 负向实验（四种"引脚不听话"，各 10 分钟）
 
 | # | 改法 | 预期现象 | 根因 |
@@ -3609,6 +3621,13 @@ sudo cat /sys/kernel/debug/pinctrl/*/pinmux-pins | grep -i 'gpio1-1'
 # ③ 电气属性（上下拉、驱动强度）
 sudo cat /sys/kernel/debug/pinctrl/*/pinconf-pins | grep -i 'pin 33'
 ```
+
+> ⚠️ **本板实测（2026-12-12）**：`/sys/kernel/debug/pinctrl/` **目录不存在**（`cat .../pinmux-pins` 报 `No such file or directory`）——这版 4.19 的 rockchip pinctrl 没注册 debugfs 节点。所以第 ② 条在本板用不了，判断"复用是否生效"改用两条替代：
+>
+> 1. `debug/gpio` 里该脚出现、且方向/电平随写入变化（`out lo` ⇄ `out hi`）；
+> 2. 万用表量针脚实际电压（3.3 V / 0 V）。
+>
+> `debug/gpio` 本身是正常的，第 ① 条照旧可用。
 
 装了 libgpiod 还可以 `gpioinfo`，输出更友好：
 
@@ -4081,6 +4100,7 @@ $ sudo ls /boot/dtb/overlay/
 - [x] **实验 4 通过**（2026-12-05，全程离线、未重启）：`lab_gpio.dtbo` 经 `cpp` + `dtc -@` 编出；`fdtoverlay` 合并**零报错**（`&gpio1`、`&pinctrl`、`&pcfg_pull_none` 三个 fixup 全部解析）；合并结果 `led-gpios = <0xfb 0x01 0x00>`（3 个 cell）、`pinctrl-0 = <0x322>` 与 `lab-gpio-pin` 的 `phandle = <0x322>` 一致、`rockchip,pins = <1 1 0 0x146>`
 - [x] **实验 5 通过**（2026-12-05）：`labdrv.ko` 上板 `probe` 打印 `greeting = hello,dts` / `magic = 0x1234` / `probe ok, node = /lab_hello`，`rmmod` 打印 `removed`。**阶段 2.2 实验 0–5 全部走通**
 - [x] **实验 6 通过**（2026-12-05，阶段 2.3 收尾）：`labdev` 一份驱动认领两个节点，`lab-dev0`/`lab-dev1` 都 probe 成功，两个 `/dev/labdevN` 与两个 `/sys/devices/platform/lab-devN/` 齐备，`magic` 分别 `0x1234`/`0x5678`（数据隔离）。**实测发现 `/dev` 编号与节点名错位**（`ida` 按 probe 顺序分配，`lab-dev1` 先 probe 拿到 id=0），已在 2.3.6 记录成因与 `of_alias_get_id`/`reg` 两种稳定化写法
+- [x] **实验 7（`labled`）软件链路通过**（2026-12-12，阶段 2.4）：`lab_gpio` 节点上板（`led-gpios = <0xfb 0x01 0x00>`、`pinctrl-0 = <0x322>`、`rockchip,pins = <1 1 0 ...>`）；`labled.ko` probe 打印 `gpio=33 value=0`；`echo 1/0` 后 `debug/gpio` 从 `out lo` → `out hi` → `out lo`，**电平双向翻转**。物理侧未验证（针上无负载，写 1 不会亮）。另实测本板 **没有** `/sys/kernel/debug/pinctrl/`，`pinmux-pins` 不可用
 
 ### 11.4 进展日志
 
@@ -4097,6 +4117,7 @@ $ sudo ls /boot/dtb/overlay/
 | 2026-12-05 | 同步补写纪实文档**第十五章**（WSL 从零到第一个 `.ko`：两个脚本、7 个 WSL 坑、17 条报错对照）与**第 10 节**（VS Code Remote-WSL 看内核代码） |
 | 2026-12-05 | **大纲全篇审计与纠错**：清掉 6 处 configfs 残留（安全边界、实验 5 验收、失败对照表、2.2.13 验收、决策 11、11.5 入口）；补 U-Boot 侧 `fdt apply` 机制与多 overlay 顺序语义、`fdtoverlay` 离线验证、实验 5 的 Makefile/上板/三种负向实验、`i2c-tools` 装法、多 overlay 收尾；旧 IP `192.168.1.18` 改 `192.168.1.8` |
 | 2026-12-05 | **大纲进度同步 + 2.3 展开**：11.3 按实验 2/3 结果重排，11.5 三个入口改为 2.3 → 40pin 接线 → 备份校验，11.6 更正云主机内存为 2 GiB；2.3 由 5 条要点扩为完整章节（`labdev` 完整代码、`devm` 错误路径、sysfs 规约、双节点多实例、三条负向实验、验收清单） |
+| 2026-12-12 | **阶段 2.4 打通**：`lab_gpio` overlay 上板（离线 `fdtoverlay` 先验过，phandle `0xfb`/`0x322` 全部解析）；`labled.ko` 用 `devm_gpiod_get("led")` 拿到 gpio33，`echo 1/0` 使 `debug/gpio` 在 `out lo`/`out hi` 间翻转。踩坑：① 写 1 灯不亮——针上没负载，板载闪烁灯属 LED 子系统；② `/sys/kernel/debug/pinctrl/` 在本板不存在，`pinmux-pins` 不可用，改用 `debug/gpio` + 万用表 |
 | 2026-12-05 晚 | **阶段 2.2 收官**：实验 4 `lab_gpio` 用 `fdtoverlay` 离线合并一次通过（三个 fixup 全解析，`led-gpios` 3 cell、`pinctrl-0` 与 `lab-gpio-pin` phandle 互指），**没有为此重启一次**；实验 5 `labdrv` 上板 `probe` 打印 `greeting`/`magic`/`probe ok, node = /lab_hello`，`rmmod` 干净。踩坑：`lab_gpio.dts` 未创建时 `cpp` 报"文件不存在 + `-x` 无效"两条互相牵连的信息；`$K` 变量在新终端里为空导致 `-I` 指错 |
 | 2026-12-05 深夜 | **阶段 2.3 实验 6 完成**：`labdev`（misc 设备 + 两个 sysfs 属性 + `devm_*` + `ida`）一次编译通过，`lab-dev0`/`lab-dev1` 双节点同时 probe，`/dev/labdevN` 与 `/sys/devices/platform/lab-devN/` 都在，两个 `magic` 各是 `0x1234`/`0x5678`。**发现并记录 `/dev` 编号与节点名错位**：`ida_simple_get` 分配的是 probe 顺序，与 dts 书写顺序无关（本次 `lab-dev1` 先 probe → `id=0`），已写进 2.3.6 并给出用 `of_alias_get_id()` 或 `reg` 稳定的做法。操作坑：`/tmp` 是 tmpfs，**先 scp 再重启就白推**——正确顺序是"重启验节点 → 再 scp .ko → insmod" |
 
