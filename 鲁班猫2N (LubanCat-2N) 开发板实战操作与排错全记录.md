@@ -1786,7 +1786,7 @@ Windows
 三条纪律：
 
 1. 代码只在 `~/lubancat-repo` 里改；`~/lubancat/kernel` 是编译依赖，不碰；
-2. **提交和推送都在 WSL 里做**；Windows 那份仓库只负责 `git pull` 看文档；
+2. **提交和推送都在 WSL 里做**；**Windows 那份（`D:\AI\deepseek\lubancat`）只是浏览副本，不要求最新**——要看最新就在 WSL 里看，或在 Windows 上 `git pull` 一次。**绝不要在 Windows 副本上改文档/代码再指望它进库**：两侧会各写一份、然后分叉；
 3. 网络完全依赖 Windows 上的 Watt Toolkit —— **它没开或加速没启用，WSL 立刻连不上**。
 
 ### 2. 坑一：`git clone` 报 `Connection refused`【踩过】
