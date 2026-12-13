@@ -5375,21 +5375,442 @@ cat /proc/bus/input/devices | grep -c lubancat-inkey   # 0（正常版能反注�
 | ④ | 上报的键码 | `code 28 (KEY_ENTER)` | 报什么键由驱动决定 |
 #### 3.2 I2C 子系统（1.5 周）
 
-- 协议层：`i2c_driver` + `id_table`（或 `of_match_table`）、`probe` 里拿到 `i2c_client`
-- 传输 API：`i2c_transfer()`（组合消息）、`i2c_smbus_read_byte_data()`（简单寄存器）
-- `regmap`：把"寄存器读写"抽象掉，`devm_regmap_init_i2c()`，后续 SPI 设备可复用同一份逻辑
-- 40pin 使能：在 `/boot/uEnv/uEnvLubanCat2N-V3.txt` 打开 `dtoverlay=/dtb/overlay/rk356x-lubancat-i2c3-m0-overlay.dtbo`（或 i2c5），重启后 `ls /dev/i2c-*`
-- 电源域、上拉电阻、`i2c_get_clientdata()`
+##### 3.2.0 整体认知：I2C 的五层验证法
 
-**实验对象：你手上的 SSD1306 OLED**（I2C 版 4 根线，VCC/GND 接 3.3V 与 GND，SCL/SDA 接 40pin 的 I2C）
+input 那套"从内到外"的顺序，在 I2C 上照样成立，只是每层看的东西变了：
 
-1. 先确认总线是否已开：`ls /dev/i2c-*`；没有就开 overlay（`rk356x-lubancat-i2c3-m0` 或 `rk356x-lubancat-i2c5-m0`），或确认主 dts 里该总线 `status = "okay"`。
-2. `i2cdetect -y 3` 扫到 `3c`（或 `3d`）说明接线与供电正确（`i2cdetect` 属 `i2c-tools` 包，Debian 10 默认没装，装法见 2.2.8"顺带装 i2c-tools"）。
-3. 先跑内核现成驱动（`CONFIG_AUXDISPLAY` + `CONFIG_SSD1306`）：加载后出现 `/dev/ssd1306-0`，`echo` 字符即可看到屏幕变化 —— 这是"站在子系统肩膀上"的体验。
-4. 再自己写：字符设备 + `i2c_transfer()`，发初始化序列 + 按页写 GDDRAM，实现"写满一屏"。
+| 层 | input 里看什么 | I2C 里看什么 | 命令 |
+|---|---|---|---|
+| 注册层 | `input: xxx as .../inputN` | 控制器 probe、`/dev/i2c-N` 出现 | `ls /dev/i2c-*`、`i2cdetect -l`、`dmesg` |
+| 配置层 | `B: EV=` / `B: KEY=` | 总线频率、引脚复用、上拉 | `cat /sys/bus/i2c/devices/i2c-3/name`、`i2cdetect -l` |
+| **数据层** | `evtest` 的事件 | **从机是否应答（ACK）** | `i2cdetect -y 3` |
+| **字节层** | 24 字节记录 | **控制字节 + 命令/数据是否写进去** | `i2cset -y 3 0x3c 0x00 0xae` |
+| 生命周期层 | `rmmod` 后节点消失 | client 解绑、总线释放、无 oops | `delete_device`、`rmmod` |
 
-验收：自写驱动能显示一行文字或一张位图；连续刷新不花屏。
+I2C 和 input 最大的不同在**数据层与字节层**：总线是"共享的一条线"，所以要先证明"这根线上有你那台设备"（ACK），再证明"你说的话它听懂了"（写控制字生效）。**`i2cdetect` 只证明前者，不证明后者**——这是新手最常混的一步。
 
+##### 3.2.1 本节交付物
+
+| # | 产物 | 判据 |
+|---|---|---|
+| 1 | I2C3 使能 | `cat /proc/device-tree/i2c@fe5c0000/status` → `okay`；`/dev/i2c-3` 存在 |
+| 2 | 设备被扫到 | `i2cdetect -y 3` 在 `0x3c` 出 `3c` |
+| 3 | 能写控制字 | `i2cset -y 3 0x3c 0x00 0xae` 返回 0 |
+| 4 | 自写 `i2c_driver` | `probe ok`、屏幕出图案、`rmmod` 干净 |
+
+##### 3.2.2 协议要点：三个必须搞对的细节
+
+**① 地址是 7 位。** dts 里写 `reg = <0x3c>`，内核 `client->addr` 也是 `0x3c`；读写位由 `i2c_transfer()` 内部拼。写成 `0x78`（8 位写法）会直接 `-ENXIO`。
+
+**② SSD1306 的控制字节。** 它不是"寄存器设备"：每次传输的第一个字节是**控制字节**——`0x00` 表示"后面跟命令"，`0x40` 表示"后面跟显示数据"。所以"发一条命令"实际是写两个字节 `00 AE`。
+
+**③ `i2c_transfer()` 返回的是消息条数，不是字节数。** 这是最容易看错的地方：
+
+```c
+struct i2c_msg msg = { .addr = client->addr, .flags = 0, .len = n, .buf = buf };
+ret = i2c_transfer(client->adapter, &msg, 1);   /* 成功返回 1，不是 n */
+/* 等价于 */
+ret = i2c_master_send(client, buf, n);           /* 成功返回 n */
+```
+
+"先写寄存器地址再读数据"必须**两条消息**（第二条带 `I2C_M_RD`），靠 repeated start 串起来——这就是 `i2c_smbus_read_byte_data()` 帮你封掉的动作。SSD1306 是只写设备，本节用不到读。
+
+##### 3.2.3 引脚与接线
+
+**官方引脚表**（[野火 I2C 通讯 §3.1](https://doc.embedfire.com/linux/rk356x/quick_start/zh/latest/quick_start/40pin/i2c/i2c.html)，40pin 的 I2C 位置在 LubanCat 系列里是固定的）：
+
+| 信号 | 40pin 物理针号 |
+|---|---|
+| I2C3-SCL | **5** |
+| I2C3-SDA | **3** |
+| I2C5-SCL | 28 |
+| I2C5-SDA | 27 |
+
+**内核侧对得上**：`i2c3m0_xfer` 用的是 `GPIO1_A1`（SCL）/ `GPIO1_A0`（SDA）（`rk3568-pinctrl.dtsi:783`），即 m0 组。
+
+**SSD1306（4 线 I2C 版）接线**：
+
+| OLED 引脚 | 40pin 针号 | 功能 |
+|---|---|---|
+| VCC | **1** | 3.3V |
+| GND | **6** | GND |
+| SCL | **5** | I2C3-SCL |
+| SDA | **3** | I2C3-SDA |
+
+四条注意：
+
+1. **断电接线**，接好再上电；
+2. **VCC 用 3.3V（针 1），不要用 5V（针 2/4）**——模块上拉会把 SDA/SCL 拉到 5V，而 RK3568 的 IO 是 3.3V 域；
+3. 模块一般**自带 4.7 kΩ 上拉**，不用外加；
+4. 杜邦线 **< 15 cm**，长了容易 `-EREMOTEIO`。
+
+##### 3.2.4 前置：把 I2C3 打开（实测 2026-12-13）
+
+SoC 的 dtsi 里 I2C3 默认 `disabled`，要靠 overlay 打开。本板用的是最小 overlay（只有一行 `status`）：
+
+```dts
+/dts-v1/;
+/plugin/;
+
+&i2c3 {
+	status = "okay";
+};
+```
+
+```bash
+# 编 + 放 + 改 uEnv（路径不带 /boot！）
+dtc -@ -I dts -O dtb -o lab_i2c3.dtbo lab_i2c3.dts
+sudo cp lab_i2c3.dtbo /boot/dtb/overlay/
+echo 'dtoverlay=/dtb/overlay/lab_i2c3.dtbo' | sudo tee -a /boot/uEnv/uEnvLubanCat2N-V3.txt
+sudo reboot
+```
+
+实测输出：
+
+```console
+$ cat /proc/device-tree/i2c@fe5c0000/status; echo
+okay
+$ ls /dev/i2c-*
+/dev/i2c-0  /dev/i2c-1  /dev/i2c-3  /dev/i2c-6
+$ i2cdetect -l
+i2c-3   unknown         rk3x-i2c                                N/A
+i2c-1   unknown         rk3x-i2c                                N/A
+i2c-6   unknown         DesignWare HDMI                         N/A
+i2c-0   unknown         rk3x-i2c                                N/A
+```
+
+> ⚠️ **收摊会把它关掉**：本板 uEnv 里那条 `dtoverlay=…lab_i2c3.dtbo` 一旦被注释，`status` 立刻回 `disabled`、`/dev/i2c-3` 消失。做 3.2 期间别动它。
+
+##### 3.2.5 五层验证（实测 2026-12-13）
+
+```console
+$ sudo i2cdetect -y 3
+     0  1  2  3  4  5  6  7  8  9  a  b  c  d  e  f
+30: -- -- -- -- -- -- -- -- -- -- -- -- 3c -- -- --
+```
+
+**`3c` 只说明"设备会应答"**，接下来验证能写：
+
+```bash
+sudo i2cset -y 3 0x3c 0x00 0xae && echo "命令写入 OK"    # 控制字节 0x00 + 关显示
+sudo i2cset -y 3 0x3c 0x00 0xaf && echo "命令写入 OK"    # 开显示
+sudo i2cset -y 3 0x3c 0x40 0xff && echo "数据写入 OK"    # 控制字节 0x40 + 像素字节
+```
+
+实测三条都返回 0。**注意判据是退出码而不是屏幕**：没发完整初始化序列（电荷泵没开）时屏幕不会变，属正常。
+
+**`UU` 的含义（重要）**：当内核驱动占用了该地址时，`i2cdetect` 打印 **`UU`**（in Use）并**跳过探测**，不会显示 `3c`：
+
+```text
+30: -- -- -- -- -- -- -- -- -- -- -- -- UU -- -- --     ← 驱动已绑定
+```
+
+所以判据是：
+
+| 显示 | 含义 |
+|---|---|
+| `3c` | 有设备应答，**无驱动**占用 |
+| **`UU`** | 地址被**内核驱动**占用（驱动确实挂上了） |
+| `--` | 无人应答 |
+
+`i2cdetect` 需要 `sudo`（`/dev/i2c-3` 是 `crw-------`）。
+
+> 别用 `i2cget` 读 SSD1306：它是只写设备，读会 `-ENXIO`，属设备特性而非接线错。
+
+##### 3.2.6 内核自带驱动：4.19 的真相（更正旧版说法）
+
+早先本节写的是"先跑 `CONFIG_AUXDISPLAY` + `CONFIG_SSD1306`，出现 `/dev/ssd1306-0`"。**这在 4.19.232 上不成立**，实测核对如下：
+
+| 检查 | 结果 |
+|---|---|
+| `ls drivers/auxdisplay/` | `arm-charlcd cfag12864b charlcd hd44780 ht16k33 img-ascii-lcd ks0108 panel` —— **没有 `ssd1306.c`** |
+| `grep 'config SSD1306' drivers/auxdisplay/Kconfig` | 无 |
+| 树内真正支持 I2C OLED 的 | `drivers/video/fbdev/ssd1307fb.c`，`compatible = "solomon,ssd1306fb-i2c"`（:525），出来是 **`/dev/fbX`**（framebuffer） |
+| 本板配置 | `CONFIG_FB=y`，但 **`# CONFIG_FB_SSD1307 is not set`** |
+
+结论：**本板没有可用的内核 OLED 驱动**，要么重编内核打开 `CONFIG_FB_SSD1307`（不值得），要么自己写——走 3.2.7。
+
+（另外 `drivers/staging/fbtft/fb_ssd1306.c` 是**SPI** 版，不能驱动 I2C 屏。）
+
+##### 3.2.7 自写 `i2c_driver`：完整代码
+
+目录 `code/my_drivers/09_labssd/`。
+
+```c
+// SPDX-License-Identifier: GPL-2.0
+#include <linux/module.h>
+#include <linux/i2c.h>
+#include <linux/of.h>
+#include <linux/miscdevice.h>
+#include <linux/fs.h>
+#include <linux/uaccess.h>
+#include <linux/slab.h>
+#include <linux/mutex.h>
+#include <linux/delay.h>
+
+#define LABSSD_FB_SIZE	(128 * 8)	/* 128x64 单色，8 页 */
+
+/* SSD1306 控制字节：0x00 后跟命令，0x40 后跟显示数据 */
+#define SSD_CTRL_CMD	0x00
+#define SSD_CTRL_DATA	0x40
+
+struct labssd {
+	struct i2c_client	*client;
+	struct miscdevice	mdev;
+	struct mutex		lock;
+	u8			fb[LABSSD_FB_SIZE];
+};
+
+static int ssd_send(struct labssd *ssd, u8 ctrl, const u8 *buf, int len)
+{
+	u8 tmp[1 + 128];
+	int chunk, ret;
+
+	mutex_lock(&ssd->lock);
+	while (len > 0) {
+		chunk = min(len, 128);
+		tmp[0] = ctrl;
+		memcpy(tmp + 1, buf, chunk);
+		ret = i2c_master_send(ssd->client, tmp, chunk + 1);
+		if (ret != chunk + 1) {
+			mutex_unlock(&ssd->lock);
+			dev_err(&ssd->client->dev,
+				"i2c write failed: %d (want %d)\n", ret, chunk + 1);
+			return ret < 0 ? ret : -EIO;
+		}
+		buf += chunk;
+		len -= chunk;
+	}
+	mutex_unlock(&ssd->lock);
+	return 0;
+}
+
+static int ssd_cmd(struct labssd *ssd, const u8 *cmd, int len)
+{
+	return ssd_send(ssd, SSD_CTRL_CMD, cmd, len);
+}
+
+/* 水平寻址模式下，一次写满 8 页 */
+static int ssd_flush(struct labssd *ssd)
+{
+	static const u8 window[] = {
+		0x21, 0x00, 0x7f,	/* 列 0..127 */
+		0x22, 0x00, 0x07,	/* 页 0..7   */
+	};
+	int ret;
+
+	ret = ssd_cmd(ssd, window, sizeof(window));
+	if (ret)
+		return ret;
+	return ssd_send(ssd, SSD_CTRL_DATA, ssd->fb, sizeof(ssd->fb));
+}
+
+/* 缺 0x8D,0x14（电荷泵）就会全黑——最常见的坑 */
+static const u8 ssd_init_seq[] = {
+	0xAE, 0xD5, 0x80, 0xA8, 0x3F, 0xD3, 0x00, 0x40,
+	0x8D, 0x14, 0x20, 0x00, 0xA1, 0xC8, 0xDA, 0x12,
+	0x81, 0xCF, 0xD9, 0xF1, 0xDB, 0x40, 0xA4, 0xA6, 0xAF,
+};
+
+static ssize_t labssd_write(struct file *f, const char __user *ubuf,
+			    size_t len, loff_t *ppos)
+{
+	struct labssd *ssd = container_of(f->private_data, struct labssd, mdev);
+	loff_t off = *ppos;
+	size_t n;
+	int ret;
+
+	if (off < 0 || off >= (loff_t)sizeof(ssd->fb))
+		return -EINVAL;
+	n = min_t(size_t, len, sizeof(ssd->fb) - (size_t)off);
+
+	mutex_lock(&ssd->lock);
+	if (copy_from_user(ssd->fb + off, ubuf, n)) {
+		mutex_unlock(&ssd->lock);
+		return -EFAULT;
+	}
+	mutex_unlock(&ssd->lock);
+
+	*ppos = off + n;
+	ret = ssd_flush(ssd);
+	return ret ? ret : (ssize_t)n;
+}
+
+static const struct file_operations labssd_fops = {
+	.owner  = THIS_MODULE,
+	.write  = labssd_write,
+	.llseek = no_llseek,
+};
+
+static int labssd_probe(struct i2c_client *client, const struct i2c_device_id *id)
+{
+	struct labssd *ssd;
+	int ret, i;
+
+	if (!i2c_check_functionality(client->adapter, I2C_FUNC_I2C))
+		return -ENODEV;
+
+	ssd = devm_kzalloc(&client->dev, sizeof(*ssd), GFP_KERNEL);
+	if (!ssd)
+		return -ENOMEM;
+	ssd->client = client;
+	mutex_init(&ssd->lock);
+
+	ret = ssd_cmd(ssd, ssd_init_seq, sizeof(ssd_init_seq));
+	if (ret) {
+		dev_err(&client->dev, "init sequence failed: %d\n", ret);
+		return ret;
+	}
+
+	/* 可见测试图案：黑白相间横条纹，证明 probe 真写进去了 */
+	for (i = 0; i < 8; i++)
+		memset(ssd->fb + i * 128, (i & 1) ? 0x55 : 0xaa, 128);
+	ret = ssd_flush(ssd);
+	if (ret)
+		return ret;
+
+	ssd->mdev.minor = MISC_DYNAMIC_MINOR;
+	ssd->mdev.name  = "labssd";
+	ssd->mdev.fops  = &labssd_fops;
+	ssd->mdev.mode  = 0666;
+	ret = misc_register(&ssd->mdev);
+	if (ret) {
+		dev_err(&client->dev, "misc_register failed: %d\n", ret);
+		return ret;
+	}
+
+	i2c_set_clientdata(client, ssd);
+	dev_info(&client->dev, "probe ok: addr=0x%02x, /dev/labssd ready\n",
+		 client->addr);
+	return 0;
+}
+
+static int labssd_remove(struct i2c_client *client)
+{
+	struct labssd *ssd = i2c_get_clientdata(client);
+
+	misc_deregister(&ssd->mdev);
+	dev_info(&client->dev, "removed\n");
+	return 0;
+}
+
+static const struct of_device_id labssd_of_match[] = {
+	{ .compatible = "lubancat,labssd" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, labssd_of_match);
+
+/* 有这张表，/sys/.../new_device 才能按名字实例化（免重启调试） */
+static const struct i2c_device_id labssd_id[] = {
+	{ "labssd", 0 },
+	{ }
+};
+MODULE_DEVICE_TABLE(i2c, labssd_id);
+
+static struct i2c_driver labssd_driver = {
+	.driver = {
+		.name		= "labssd",
+		.of_match_table	= labssd_of_match,
+	},
+	.probe		= labssd_probe,
+	.remove		= labssd_remove,	/* 4.19 返回 int */
+	.id_table	= labssd_id,
+};
+module_i2c_driver(labssd_driver);
+
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("I2C SSD1306 demo: init sequence + framebuffer write");
+```
+
+**Makefile**（`@@` → TAB）：
+
+```makefile
+obj-m += labssd.o
+KDIR          ?= $(HOME)/lubancat/kernel
+ARCH          ?= arm64
+CROSS_COMPILE ?= aarch64-linux-gnu-
+
+all:
+@@$(MAKE) -C $(KDIR) ARCH=$(ARCH) CROSS_COMPILE=$(CROSS_COMPILE) M=$(CURDIR) modules
+clean:
+@@$(MAKE) -C $(KDIR) ARCH=$(ARCH) CROSS_COMPILE=$(CROSS_COMPILE) M=$(CURDIR) clean
+```
+
+**两条实例化路径**
+
+| 路径 | 做法 | 要不要重启 | 适用 |
+|---|---|---|---|
+| **B `new_device`**（调驱动首选） | `echo labssd 0x3c \| sudo tee /sys/bus/i2c/devices/i2c-3/new_device` | **不用** | 改驱动反复试 |
+| A overlay 节点 | dts 里 `oled@3c { compatible = "lubancat,labssd"; reg = <0x3c>; }` → reboot | 要 | 定稿、随系统启动 |
+
+**实测（2026-12-13，B 路径）**：
+
+```console
+$ sudo insmod /tmp/labssd.ko
+$ echo labssd 0x3c | sudo tee /sys/bus/i2c/devices/i2c-3/new_device
+labssd 0x3c
+
+$ dmesg | tail -3
+[ 1741.049050] labssd 3-003c: probe ok: addr=0x3c, /dev/labssd ready
+[ 1741.050098] i2c i2c-3: new_device: Instantiated device labssd at 0x3c
+
+$ ls -l /dev/labssd
+crw-rw-rw- 1 root root 10, 54 ... /dev/labssd
+
+$ sudo dd if=/dev/urandom of=/dev/labssd bs=1024 count=1
+1024 bytes copied, dd rc=0                  ← 屏幕从条纹变随机噪点
+```
+
+**收尾（实测）**：
+
+```console
+$ echo 0x3c | sudo tee /sys/bus/i2c/devices/i2c-3/delete_device
+[ 2206.988721] labssd 3-003c: removed
+$ sudo i2cdetect -y 3
+30: -- -- -- -- -- -- -- -- -- -- -- -- 3c -- -- --   ← UU 变回 3c
+$ sudo rmmod labssd
+$ ls /sys/bus/i2c/devices/ | grep 3-003c                ← 空
+```
+
+**`UU` ↔ `3c` 的切换就是"驱动绑定/解绑"最直观的可视化**，比看 sysfs 软链还快。
+
+##### 3.2.8 四个观察实验（各 5 分钟，改驱动重编，不用重启）
+
+| # | 改什么 | 期望现象 | 记住什么 |
+|---|---|---|---|
+| ① | 删掉 `0x8D, 0x14`（电荷泵） | `probe ok` 但屏幕**全黑** | 初始化序列少一条就"成功但不亮" |
+| ② | 把 `0x20, 0x00`（水平模式）改成 `0x02`（页模式） | 画面错位/重复 | 寻址模式决定窗口命令怎么解释 |
+| ③ | `i2c_client` 地址写成 `0x78`（8 位写法） | probe 直接 `-ENXIO` | I2C 地址是 7 位 |
+| ④ | 去掉 `labssd_id[]` 这张表 | `new_device` 报 `Invalid argument` | 手动实例化靠 `id_table` 按名字匹配 |
+
+> ② 做完记得改回来，否则后面的图案都会错位。
+
+##### 3.2.9 常见报错
+
+| 现象 | 根因 | 处理 |
+|---|---|---|
+| `i2cdetect -y 3` 全 `--` | 接线/供电/上拉/地址 | 先量 SCL/SDA 是否 3.3V 空闲高电平 |
+| `3c` 变 `UU` | 驱动占用了地址 | 正常；要扫先 `delete_device` |
+| `Permission denied` | `/dev/i2c-3` 是 `crw-------` | `sudo` |
+| probe 报 `-ENXIO` | 地址错（写成 0x78）、设备没接 | dts 写 `0x3c` |
+| `i2c write failed: -5`（`-EIO`） | 从机 NAK：时序/上拉/线长 | 降频、短线、查供电 |
+| `probe ok` 但全黑 | 电荷泵/`0xAF` 缺失 | 对照 init 序列 |
+| `new_device` 报 `Invalid argument` | `id_table` 缺名字，或地址已被占 | 检查 `labssd_id[]`，先 `delete_device` |
+| `rmmod` 后 `i2cdetect` 卡住 | 驱动没释放总线 | 查 `ssd_send` 错误路径是否漏 `mutex_unlock` |
+
+##### 3.2.10 验收（全过才进 3.3）
+
+- [ ] 能解释"7 位地址"与"控制字节 `0x00`/`0x40`"
+- [ ] 能说出 `i2c_transfer` 返回**消息条数**、`i2c_master_send` 返回**字节数**
+- [ ] `i2cdetect -y 3` 扫到 `3c`；驱动绑定后变 `UU`
+- [ ] `i2cset` 三条写入均返回 0
+- [ ] 自写驱动 `probe ok`，屏幕出条纹；写 1024 字节变噪点
+- [ ] `delete_device` + `rmmod` 后 `3-003c` 消失、`i2cdetect` 回 `3c`、无 oops
+- [ ] 能说出为什么本板**不能**用内核自带驱动（`CONFIG_FB_SSD1307 is not set`）
+
+##### 3.2.11 与 3.3 的衔接
+
+3.3 的 SPI 与本节的差别只有三点：**没有地址（靠片选）**、**全双工（读同时能写）**、**没有 ACK**。所以五层验证法照用，只是"数据层"从"扫地址"变成"读 JEDEC ID / 读设备 ID"——那是一个比 ACK 更强的存在性证明。
 #### 3.3 SPI 子系统（1 周）
 
 `spi_driver` + `spi_device`、`spi_setup()`（模式 0–3、bits_per_word、max_speed_hz）、`spi_sync/spi_async`。
@@ -5903,7 +6324,7 @@ $ sudo ls /boot/dtb/overlay/
 - [ ] **40pin 总线状态**：`ls /dev/i2c-* /dev/spidev* /dev/ttyS*` —— I2C3 已由实验 3 出现在 `/dev/i2c-3`，SPI3、UART 还没核过
 - [ ] 板端 `sudo apt install linux-headers-4.19.232`，`ls /lib/modules/$(uname -r)/build/Makefile` 通过
 - [ ] 板端 `dtc -I dtb -O dts /boot/dtb/rk3568-lubancat-2n-v3.dtb` 反编译**主 dtb** 存档：overlay 侧已确认 I2C3 变 `okay`，但主 dtb 的原始 `status` 值得留底（2.2.8）
-- [ ] SSD1306 接线 + `i2cdetect -y 3` 扫到 `3c`（阶段 3 的 3.2 节要用）
+- [x] **SSD1306 接线 + `i2cdetect -y 3` 扫到 `3c`**（2026-12-13）：40pin 针 1=3.3V、6=GND、5=SCL、3=SDA；扫描出 `3c`，`i2cset` 三条写入均返回 0；自写 `labssd` 驱动 `probe ok`、屏幕出条纹与噪点，`delete_device`+`rmmod` 后回 `3c` 且无 oops
 - [x] **实验 8（2.5 中断）完成**（2026-12-12）：节点 `lab-key`（GPIO1_B0 / 40）+ `labkey.ko`（threaded irq + `IRQF_ONESHOT` + 20 ms 消抖 + 300 ms 锁定期 + 等稳定松开）；单次按键中断 +2、计数 +1；长按 3 秒中断 +27、计数 +1。**消抖迭代三代才稳定**（详见 2.5.9）
 - [x] **实验 9（2.6 poll/异步通知）完成**（2026-12-12）：`/dev/labkey` 上线，阻塞读、`poll` 5 秒超时、`SIGIO`、`O_NONBLOCK → EAGAIN` 四条路径全通；踩坑：**极性写反**（ACTIVE_LOW 下 1 = 按下）导致 `poll` 永不触发、**通知时机**放在等松开之后导致事件延迟到拔线（详见 2.6.9）
 - [ ] **实验 10（3.1 input 子系统）进行中**：开始日期 **2026-12-12**，`lab-key` 加 `linux,code`，驱动加 `input_dev`（`input_report_key` + `input_sync`），用 `evtest` 验证
@@ -5951,6 +6372,9 @@ $ sudo ls /boot/dtb/overlay/
 | 2026-12-13 | **3.1 附录验证（ 8_inkey 虚拟按键）**：input_allocate_device + input_set_capability(EV_KEY, KEY_A/KEY_ENTER) + input_report_key + input_sync，加载后 input3/event3 自动出现；evtest 显示 us 0x6（BUS_VIRTUAL）与能力表恰好 4 项，触发得到 KEY_A 的 1/0 各跟一条 SYN_REPORT，同一对时间戳相同（同一次 sysfs 写入），mmod 后节点消失、无 oops。走这条路是因为它**不需要 dts、不需要重启**，可先把框架验证干净；真实按键仍走 3.1.4–3.1.6 |
 
 | 2026-12-13 | **3.1.12 四个观察实验做完**：① 去 `input_sync` → 有计数无事件；② 去 `input_set_capability` → `B: EV=1`、`B: KEY=` 整行消失、`capabilities/key` 为空；③ 去 `input_unregister_device` → `rmmod` 后设备残留、实例叠加到 3 个，**读 `/proc/bus/input/devices` 直接 Oops 96000007（`Process cat`）**，因 `name`/`phys` 指向已释放的模块 `.rodata`，只能 `reboot` 清；④ 上报改 `KEY_ENTER` → `code 28`。附带实测：`input5 ↔ event3`（两套 ida 独立）、`H: Handlers=kbd event3 dmcfreq`（取号必须按 token 匹配，`eventN` 不紧跟 `=`）、`B: KEY=50000000` = KEY_ENTER+KEY_A |
+
+| 2026-12-13 | **阶段 3.2 打通（I2C + SSD1306）**：I2C3 经 lab_i2c3.dtbo 使能（status=okay、/dev/i2c-3）；官方引脚表 SCL=针5、SDA=针3，内核侧 i2c3m0_xfer=GPIO1_A1/A0；i2cdetect -y 3 扫到 3c，i2cset 三条控制字写入返回 0。**更正旧说法**：4.19 的 drivers/auxdisplay/ 无 ssd1306.c，本板 CONFIG_FB_SSD1307 is not set，内核无可用 OLED 驱动。自写  9_labssd（i2c_driver + id_table + miscdevice + 初始化序列 + 水平寻址整屏刷新），用 **
+ew_device 免重启实例化**跑通：probe ok、/dev/labssd(10,54)、dd 1024 字节后屏幕变噪点；驱动绑定时 i2cdetect 显示 **UU**，delete_device 后回 3c |
 
 ### 11.5 下次继续的三个入口
 
