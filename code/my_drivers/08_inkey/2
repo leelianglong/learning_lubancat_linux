@@ -1,0 +1,18 @@
+make -C /home/lilianglong/lubancat/kernel ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- M=/home/lilianglong/lubancat-repo/code/my_drivers/08_inkey modules
+make[1]: Entering directory '/home/lilianglong/lubancat/kernel'
+
+  WARNING: Symbol version dump ./Module.symvers
+           is missing; modules will have no dependencies and modversions.
+
+  Building modules, stage 2.
+  MODPOST 1 modules
+make[1]: Leaving directory '/home/lilianglong/lubancat/kernel'
+make -C /home/lilianglong/lubancat/kernel ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- M=/home/lilianglong/lubancat-repo/code/my_drivers/08_inkey modules
+make[1]: Entering directory '/home/lilianglong/lubancat/kernel'
+
+  WARNING: Symbol version dump ./Module.symvers
+           is missing; modules will have no dependencies and modversions.
+
+  Building modules, stage 2.
+  MODPOST 1 modules
+make[1]: Leaving directory '/home/lilianglong/lubancat/kernel'

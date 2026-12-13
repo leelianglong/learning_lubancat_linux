@@ -5135,6 +5135,172 @@ $ sudo rmmod inkey
 
 - 手边没按键、只想验证框架通不通 → 用本附录，5 分钟；
 - 要让真实按键被桌面环境（X / Wayland / `libinput`）识别 → 回 3.1.4–3.1.6 的 `labkey` + `linux,code` 路线，那才是把硬件交出去的正解。
+##### 3.1.12 四个观察实验：把 input 的契约逐个拆掉（各 3–5 分钟）
+
+> 全部在 `08_inkey`（3.1.11 的虚拟按键）上做：**不碰 dts、不用重启**，只有 ③ 会留下僵尸设备、收尾必须 `reboot`。每轮固定六步，**一次只改一处**——两个变量叠在一起，现象就说不清是谁造成的。
+
+```bash
+# WSL
+cd ~/lubancat-repo/code/my_drivers/08_inkey
+git restore inkey.c            # 每轮从干净版开始（已提交过，不需要 .bak）
+# ……改一处……
+make 2>&1 | tail -3            # 必须有 LD [M] …/inkey.ko
+scp inkey.ko cat@192.168.1.13:/tmp/    # IP 以实际为准，DHCP 会变
+```
+
+```bash
+# 板上
+sudo rmmod inkey
+sudo insmod /tmp/inkey.ko
+```
+
+**取号：两条命令，别互推。** `inputN` 与 `eventN` 来自两套独立计数器，实测出现过 `input5 ↔ event3`。
+
+```bash
+IN=$(ls /sys/class/input/ | grep '^input' | while read i; do
+        [ "$(cat /sys/class/input/$i/name 2>/dev/null)" = "lubancat-inkey" ] && echo "$i"
+     done | tail -1)
+EV=$(grep -A7 -i 'name="lubancat-inkey"' /proc/bus/input/devices |
+     tr ' ' '\n' | grep -E '^event[0-9]+$' | head -1)
+echo "IN=$IN  EV=$EV"
+```
+
+> ⚠️ 别用 `sed 's/.*Handlers=\(event[0-9]*\)/\1/'` 取号：**`Handlers=` 后面不止 `eventN`**。本板实测是 `H: Handlers=kbd event3 dmcfreq`——`kbd` 是键盘 handler（因为设备声明了 `EV_KEY`）、`dmcfreq` 是 Rockchip 私有 handler，`event3` 既不在行首也不紧跟 `=`。必须按 token 匹配。
+
+##### ① 注释 `input_sync()` —— 有计数、无事件
+
+```c
+	input_report_key(inkey_dev, KEY_A, val ? 1 : 0);
+	// input_sync(inkey_dev);		/* ← 注释 */
+	press_count++;
+```
+
+| 观察 | 结果 |
+|---|---|
+| `evtest /dev/input/$EV` | **一条事件都不打印** |
+| `cat /sys/class/input/$IN/count` | 仍随每次 `press` **+1** |
+| `hexdump -C /dev/input/$EV` | 同样不刷（读的是同一个 evdev 缓冲） |
+
+**为什么**：`input_report_key()` 只把事件放进客户端的 pending 缓冲，evdev 收到 `EV_SYN + SYN_REPORT` 才把它交付给 userspace。没有 sync，事件永远不落地——而驱动代码本身**执行得好好的**（计数在涨）。
+
+##### ② 注释两行 `input_set_capability()` —— 能力表塌成只剩 `EV_SYN`
+
+```c
+	// input_set_capability(inkey_dev, EV_KEY, KEY_A);
+	// input_set_capability(inkey_dev, EV_KEY, KEY_ENTER);
+```
+
+四处证据（都在 `/proc` 和 `evtest` 里，不需要打印日志）：
+
+```text
+$ cat /proc/bus/input/devices | grep -A7 lubancat-inkey
+N: Name="lubancat-inkey"
+S: Sysfs=/devices/virtual/input/input5
+H: Handlers=kbd event3 dmcfreq
+B: PROP=0
+B: EV=1                 ← 只剩 bit0（EV_SYN）；正常态是 3（EV_SYN|EV_KEY）
+（B: KEY= 那一行整行消失）
+```
+
+| 观察 | 正常态 | ② 之后 |
+|---|---|---|
+| `B: EV=` | `3` | **`1`** |
+| `B: KEY=` | `50000000`（bit28 + bit30） | **整行消失** |
+| `evtest` 的 `Supported events` | `EV_SYN` + `EV_KEY` + 两个 code | **只剩 `EV_SYN`** |
+| `count` | 递增 | **仍递增**（代码在跑） |
+| `capabilities/key` | 一串十六进制 | **空**（全零时内核不打任何字符） |
+
+**为什么**：`input_handle_event()` 里有 `is_event_supported(code, dev->keybit, KEY_MAX)` 判断，没声明就 `return`——**不报错、不打日志**。所以用户态看到的是"设备好好的，就是没反应"。
+
+> `B: KEY=50000000` 值得记：`0x50000000` = bit30(`KEY_A`,0x1e) + bit28(`KEY_ENTER`,0x1c)，正好是声明的两个键。它和"整行消失"形成对照，比读文档直观。
+
+##### ③ 注释 `input_unregister_device()` —— 残留 → 叠加 → 读 `/proc` 即 Oops
+
+```c
+static void __exit inkey_exit(void)
+{
+	device_remove_file(&inkey_dev->dev, &dev_attr_count);
+	device_remove_file(&inkey_dev->dev, &dev_attr_press);
+	// input_unregister_device(inkey_dev);	/* ← 注释 */
+	pr_info("inkey: unregistered\n");
+}
+```
+
+三级递进（**实测**）：
+
+| 步 | 操作 | `grep -c lubancat-inkey` | 说明 |
+|---|---|---|---|
+| 1 | `rmmod` | **1**（正常版是 0） | 设备没消失 |
+| 2 | `insmod` | **2** | 僵尸 + 新实例 |
+| 3 | 再 `rmmod`/`insmod` 两次 | **3** | 线性叠加 |
+| 4 | `cat /proc/bus/input/devices` | — | **Oops** |
+
+```text
+Internal error: Oops: 96000007 [#1] SMP
+Process cat (pid: 6661, stack limit = 0x00000000dc5d0bcb)
+Code: d2800004 2a0403e6 eb0400ff 54000060 (38646845)
+```
+
+`96000007`：data abort（EL1），`DFSC=0x07` = translation fault level 3 —— 读了一个已释放/未映射的地址。
+
+**为什么不是单纯"泄漏"**：`input_dev->name` / `->phys` 指向的是**模块的 `.rodata`**：
+
+```c
+inkey_dev->name = "lubancat-inkey";          /* 字符串在模块里 */
+inkey_dev->phys = "lubancat/input/inkey0";   /* 同上 */
+```
+
+`rmmod` 之后模块内存已释放，而这些指针还挂在 input core 的设备链表上 → 任何读取方（`/proc/bus/input/devices`、`sysfs`、udev）一碰就踩空。所以 ③ 的结论是：**漏掉反注册 = 设备残留 + 野指针，读取即崩**，不只是"资源泄漏"。
+
+**清理**：`input_dev` 已无主，`rmmod` 收不回来，**只能 `reboot`**。
+
+> 原计划的 ③′（把 `input_unregister_device` 提到 `device_remove_file` 之前，必崩）**没有做**——③ 已经能稳定崩，没必要再叠一次风险；而且那类崩溃要接串口才看得到现场。
+
+##### ④ 上报改成 `KEY_ENTER` —— `code 28`
+
+```c
+	input_report_key(inkey_dev, KEY_ENTER, val ? 1 : 0);   /* 原来是 KEY_A */
+```
+
+```text
+Event: time ..., type 1 (EV_KEY), code 28 (KEY_ENTER), value 1
+Event: time ..., -------------- SYN_REPORT ------------
+Event: time ..., type 1 (EV_KEY), code 28 (KEY_ENTER), value 0
+Event: time ..., -------------- SYN_REPORT ------------
+```
+
+注意：`evtest` 的**能力表不变**（`KEY_A`、`KEY_ENTER` 都还声明着），变的只是事件行里的 `code`。
+
+**为什么要做这一步**：报什么键完全由驱动决定，与硬件无关。把 ④ 和 ② 串起来还能做一次追加实验——**保留 `KEY_ENTER` 上报，同时注释掉 `input_set_capability(..., KEY_ENTER)`**，立刻退化成 ② 的现象。这就闭环了一句话：**能力位声明了什么，才能报什么。**
+
+##### 收尾与恢复
+
+```bash
+# WSL
+cd ~/lubancat-repo/code/my_drivers/08_inkey
+git restore inkey.c
+git status --short                    # 应为空
+make && scp inkey.ko cat@192.168.1.13:/tmp/
+```
+
+```bash
+# 板上（③ 跑过就必须重启）
+sudo reboot
+# 起来后
+sudo insmod /tmp/inkey.ko
+cat /proc/bus/input/devices | grep -c lubancat-inkey   # 1
+sudo rmmod inkey
+cat /proc/bus/input/devices | grep -c lubancat-inkey   # 0（正常版能反注册）
+```
+
+##### 四个实验一页总结
+
+| # | 破坏什么 | 看到什么 | 记住什么 |
+|---|---|---|---|
+| ① | `input_sync()` | 有计数、无事件 | 事件要 `SYN` 才交付 |
+| ② | `input_set_capability()` | `B: EV=1`、`B: KEY=` 消失、无事件、不报错 | 能力位是契约 |
+| ③ | `input_unregister_device()` | 残留 → 叠加 → 读 `/proc` 即 Oops | 反注册即释放；`name`/`phys` 是模块内指针 |
+| ④ | 上报的键码 | `code 28 (KEY_ENTER)` | 报什么键由驱动决定 |
 #### 3.2 I2C 子系统（1.5 周）
 
 - 协议层：`i2c_driver` + `id_table`（或 `of_match_table`）、`probe` 里拿到 `i2c_client`
@@ -5711,6 +5877,8 @@ $ sudo ls /boot/dtb/overlay/
 | 2026-12-05 深夜 | **阶段 2.3 实验 6 完成**：`labdev`（misc 设备 + 两个 sysfs 属性 + `devm_*` + `ida`）一次编译通过，`lab-dev0`/`lab-dev1` 双节点同时 probe，`/dev/labdevN` 与 `/sys/devices/platform/lab-devN/` 都在，两个 `magic` 各是 `0x1234`/`0x5678`。**发现并记录 `/dev` 编号与节点名错位**：`ida_simple_get` 分配的是 probe 顺序，与 dts 书写顺序无关（本次 `lab-dev1` 先 probe → `id=0`），已写进 2.3.6 并给出用 `of_alias_get_id()` 或 `reg` 稳定的做法。操作坑：`/tmp` 是 tmpfs，**先 scp 再重启就白推**——正确顺序是"重启验节点 → 再 scp .ko → insmod" |
 
 | 2026-12-13 | **3.1 附录验证（ 8_inkey 虚拟按键）**：input_allocate_device + input_set_capability(EV_KEY, KEY_A/KEY_ENTER) + input_report_key + input_sync，加载后 input3/event3 自动出现；evtest 显示 us 0x6（BUS_VIRTUAL）与能力表恰好 4 项，触发得到 KEY_A 的 1/0 各跟一条 SYN_REPORT，同一对时间戳相同（同一次 sysfs 写入），mmod 后节点消失、无 oops。走这条路是因为它**不需要 dts、不需要重启**，可先把框架验证干净；真实按键仍走 3.1.4–3.1.6 |
+
+| 2026-12-13 | **3.1.12 四个观察实验做完**：① 去 `input_sync` → 有计数无事件；② 去 `input_set_capability` → `B: EV=1`、`B: KEY=` 整行消失、`capabilities/key` 为空；③ 去 `input_unregister_device` → `rmmod` 后设备残留、实例叠加到 3 个，**读 `/proc/bus/input/devices` 直接 Oops 96000007（`Process cat`）**，因 `name`/`phys` 指向已释放的模块 `.rodata`，只能 `reboot` 清；④ 上报改 `KEY_ENTER` → `code 28`。附带实测：`input5 ↔ event3`（两套 ida 独立）、`H: Handlers=kbd event3 dmcfreq`（取号必须按 token 匹配，`eventN` 不紧跟 `=`）、`B: KEY=50000000` = KEY_ENTER+KEY_A |
 
 ### 11.5 下次继续的三个入口
 
