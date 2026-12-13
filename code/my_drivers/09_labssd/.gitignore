@@ -1,0 +1,13 @@
+# 本目录编译产物（源码入库，产物不入库）
+*.ko
+*.o
+*.mod
+*.mod.c
+.*.cmd
+Module.symvers
+modules.order
+*.log
+
+# shell 重定向写错时会生成名为 1 / 2 的文件
+1
+2
