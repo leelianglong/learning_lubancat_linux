@@ -4935,6 +4935,206 @@ type=0 code=0 value=0
 
 3.2 开始碰 I2C：SSD1306 屏。届时 dts 里会用 `reg = <0x3c>` 描述从机地址，驱动用 `i2c_driver` + `of_match_table` 匹配——和本节"一份驱动 + dts 描述实例"是同一套思路，只是总线从 GPIO 换成了 I2C。
 
+##### 3.1.11 附录：零硬件验证——`08_inkey` 虚拟按键（2026-12-13）
+
+> 主线（3.1.4–3.1.6）要改 dts、重启、还要接按键。**只想先确认"input 框架在本板通不通"**时用这个：虚拟按键，**不碰 dts、不重启**，改代码只换 `.ko`。两条路的 input API 完全一样，差别只在事件从哪来——`gpiod_get_value()` 换成了一次 sysfs 写入。
+
+**代码**（`code/my_drivers/08_inkey/inkey.c`）
+
+```c
+// SPDX-License-Identifier: GPL-2.0
+#include <linux/module.h>
+#include <linux/input.h>
+#include <linux/device.h>
+#include <linux/kernel.h>
+
+static struct input_dev *inkey_dev;
+static unsigned long press_count;
+
+/* 写 1 = 按下，写 0 = 抬起 */
+static ssize_t press_store(struct device *dev, struct device_attribute *attr,
+			   const char *buf, size_t n)
+{
+	unsigned long val;
+	int ret;
+
+	ret = kstrtoul(buf, 0, &val);
+	if (ret)
+		return ret;
+
+	input_report_key(inkey_dev, KEY_A, val ? 1 : 0);
+	input_sync(inkey_dev);		/* 必须：sync 之后事件才交付给 evdev */
+	press_count++;
+	return n;
+}
+static DEVICE_ATTR_WO(press);
+
+static ssize_t count_show(struct device *dev, struct device_attribute *attr,
+			  char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%lu\n", press_count);
+}
+static DEVICE_ATTR_RO(count);
+
+static int __init inkey_init(void)
+{
+	int ret;
+
+	inkey_dev = input_allocate_device();
+	if (!inkey_dev)
+		return -ENOMEM;
+
+	inkey_dev->name = "lubancat-inkey";
+	inkey_dev->phys = "lubancat/input/inkey0";
+	inkey_dev->id.bustype = BUS_VIRTUAL;	/* /proc 里显示 Bus=0006 */
+	inkey_dev->id.vendor  = 0x1d6b;
+	inkey_dev->id.product = 0x0001;
+	inkey_dev->id.version = 0x0100;
+
+	/* 能力声明：没声明的事件类型，input core 会直接丢掉 */
+	input_set_capability(inkey_dev, EV_KEY, KEY_A);
+	input_set_capability(inkey_dev, EV_KEY, KEY_ENTER);
+
+	ret = input_register_device(inkey_dev);
+	if (ret) {
+		pr_err("inkey: input_register_device failed: %d\n", ret);
+		input_free_device(inkey_dev);
+		return ret;
+	}
+
+	ret = device_create_file(&inkey_dev->dev, &dev_attr_press);
+	if (ret)
+		goto err_unreg;
+	ret = device_create_file(&inkey_dev->dev, &dev_attr_count);
+	if (ret)
+		goto err_press;
+
+	pr_info("inkey: registered '%s', now find /dev/input/eventX\n",
+		inkey_dev->name);
+	return 0;
+
+err_press:
+	device_remove_file(&inkey_dev->dev, &dev_attr_press);
+err_unreg:
+	input_unregister_device(inkey_dev);	/* 内部会 free */
+	return ret;
+}
+
+static void __exit inkey_exit(void)
+{
+	device_remove_file(&inkey_dev->dev, &dev_attr_count);
+	device_remove_file(&inkey_dev->dev, &dev_attr_press);
+	input_unregister_device(inkey_dev);
+	pr_info("inkey: unregistered\n");
+}
+
+module_init(inkey_init);
+module_exit(inkey_exit);
+
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("input subsystem demo: virtual key device");
+```
+
+三个不可省：
+
+| 位置 | 少了会怎样 |
+|---|---|
+| `input_set_capability()` | 事件被 core 静默丢弃，`evtest` 一条都看不到，**且不报错** |
+| `input_sync()` | 事件留在缓冲，不交付给 evdev |
+| exit 里 `input_unregister_device()` | 节点残留，再读它即 oops |
+
+**编译与上板**
+
+```bash
+cd ~/lubancat-repo/code/my_drivers/08_inkey
+make
+modinfo inkey.ko | grep vermagic        # 4.19.232 SMP mod_unload aarch64
+scp inkey.ko cat@192.168.1.8:/tmp/
+```
+
+```bash
+# 板上
+sudo dmesg -C
+sudo insmod /tmp/inkey.ko
+dmesg | tail -3
+cat /proc/bus/input/devices | grep -A5 'lubancat-inkey'
+```
+
+`Sysfs=…/input/input3` 里的号是 **inputN**（`press`/`count` 挂这里），`Handlers=event3` 里的号是 **eventN**（`evtest` 读这里）——两者不一定相同，别硬套。
+
+**触发**
+
+```bash
+# 终端 A
+sudo evtest /dev/input/event3
+```
+
+```bash
+# 终端 B（把 input3 换成你的号）
+echo 1 | sudo tee /sys/class/input/input3/press
+echo 0 | sudo tee /sys/class/input/input3/press
+```
+
+**`evtest` 装不上时的三条路**（本板 Debian 10 已 EOL，`apt` 常 404）
+
+```bash
+sudo apt install -y evtest                                   # ①
+# ② archive 单包：先看目录里实际的 arm64 文件名，再 wget + dpkg
+curl -s http://archive.debian.org/debian/pool/main/e/evtest/ | grep -o 'evtest_[^"]*_arm64\.deb' | tail -1
+# ③ 什么都不装也能验：
+sudo hexdump -C /dev/input/event3
+```
+
+**一帧事件就是 24 字节**（`struct input_event`，4.19 / 64 位）
+
+| 偏移 | 长度 | 字段 | 本驱动取值 |
+|---|---|---|---|
+| 0 | 16 | `timeval time`（秒 + 微秒） | 内核填 |
+| 16 | 2 | `__u16 type` | `1` = `EV_KEY`；`0` = `EV_SYN` |
+| 18 | 2 | `__u16 code` | `30` = `KEY_A`（`0x1e`） |
+| 20 | 4 | `__s32 value` | `1` 按下 / `0` 抬起 |
+
+```text
+<16 字节时间戳> 01 00 1e 00 01 00 00 00    ← EV_KEY, KEY_A, 按下
+<16 字节时间戳> 00 00 00 00 00 00 00 00    ← EV_SYN（input_sync 产生）
+```
+
+**实测（2026-12-13，本板 `input3` / `event3`）**
+
+```console
+$ sudo insmod /tmp/inkey.ko
+[  309.426391] input: lubancat-inkey as /devices/virtual/input/input3
+[  309.426736] inkey: registered 'lubancat-inkey', now find /dev/input/eventX
+
+$ sudo evtest /dev/input/event3
+Input device ID: bus 0x6 vendor 0x1d6b product 0x1 version 0x100
+Input device name: "lubancat-inkey"
+Supported events:
+  Event type 0 (EV_SYN)
+  Event type 1 (EV_KEY)
+    Event code 28 (KEY_ENTER)
+    Event code 30 (KEY_A)
+
+Event: time 1797120069.382790, type 1 (EV_KEY), code 30 (KEY_A), value 1
+Event: time 1797120069.382790, -------------- SYN_REPORT ------------
+Event: time 1797120070.480821, type 1 (EV_KEY), code 30 (KEY_A), value 0
+Event: time 1797120070.480821, -------------- SYN_REPORT ------------
+
+$ sudo rmmod inkey
+[  759.730754] inkey: unregistered
+```
+
+四条读数：
+
+1. `bus 0x6` 就是 `BUS_VIRTUAL`，`vendor/product/version` 与代码一字不差；
+2. 能力表里**只有** `EV_SYN`、`EV_KEY`、`KEY_ENTER`、`KEY_A`——正是那两行 `input_set_capability()` 的结果，多一个都没有；
+3. **同一对事件时间戳完全相同**（`1797120069.382790` 出现两次），因为 report 与 sync 出自**同一次 sysfs 写入**，中间没有别的系统调用；
+4. 按下到抬起间隔 **1.098 s**，与脚本里的 `sleep 1` 吻合，说明没有缓冲积压。
+
+**什么时候回到主线**
+
+- 手边没按键、只想验证框架通不通 → 用本附录，5 分钟；
+- 要让真实按键被桌面环境（X / Wayland / `libinput`）识别 → 回 3.1.4–3.1.6 的 `labkey` + `linux,code` 路线，那才是把硬件交出去的正解。
 #### 3.2 I2C 子系统（1.5 周）
 
 - 协议层：`i2c_driver` + `id_table`（或 `of_match_table`）、`probe` 里拿到 `i2c_client`
@@ -5509,6 +5709,8 @@ $ sudo ls /boot/dtb/overlay/
 | 2026-12-12 | **阶段 2.6 打通（poll/异步通知）**：`labkey` 加 misc 设备 `/dev/labkey` + 等待队列 + `event_seq/read_seq` + `fasync`。阻塞读、`poll`、`SIGIO`、`O_NONBLOCK→EAGAIN` 全部验证。踩两个坑：① **极性反了**——`gpiod_get_value()` 返回逻辑值，ACTIVE_LOW 下 1 = 按下，写成 0 = 按下导致 `poll` 永不触发（`cat` 却能"偶尔工作"，因为抖动会采到反向电平）；② **通知放在等松开之后**，事件要等拔线才发布，改为"计数后立刻通知" |
 | 2026-12-05 晚 | **阶段 2.2 收官**：实验 4 `lab_gpio` 用 `fdtoverlay` 离线合并一次通过（三个 fixup 全解析，`led-gpios` 3 cell、`pinctrl-0` 与 `lab-gpio-pin` phandle 互指），**没有为此重启一次**；实验 5 `labdrv` 上板 `probe` 打印 `greeting`/`magic`/`probe ok, node = /lab_hello`，`rmmod` 干净。踩坑：`lab_gpio.dts` 未创建时 `cpp` 报"文件不存在 + `-x` 无效"两条互相牵连的信息；`$K` 变量在新终端里为空导致 `-I` 指错 |
 | 2026-12-05 深夜 | **阶段 2.3 实验 6 完成**：`labdev`（misc 设备 + 两个 sysfs 属性 + `devm_*` + `ida`）一次编译通过，`lab-dev0`/`lab-dev1` 双节点同时 probe，`/dev/labdevN` 与 `/sys/devices/platform/lab-devN/` 都在，两个 `magic` 各是 `0x1234`/`0x5678`。**发现并记录 `/dev` 编号与节点名错位**：`ida_simple_get` 分配的是 probe 顺序，与 dts 书写顺序无关（本次 `lab-dev1` 先 probe → `id=0`），已写进 2.3.6 并给出用 `of_alias_get_id()` 或 `reg` 稳定的做法。操作坑：`/tmp` 是 tmpfs，**先 scp 再重启就白推**——正确顺序是"重启验节点 → 再 scp .ko → insmod" |
+
+| 2026-12-13 | **3.1 附录验证（ 8_inkey 虚拟按键）**：input_allocate_device + input_set_capability(EV_KEY, KEY_A/KEY_ENTER) + input_report_key + input_sync，加载后 input3/event3 自动出现；evtest 显示 us 0x6（BUS_VIRTUAL）与能力表恰好 4 项，触发得到 KEY_A 的 1/0 各跟一条 SYN_REPORT，同一对时间戳相同（同一次 sysfs 写入），mmod 后节点消失、无 oops。走这条路是因为它**不需要 dts、不需要重启**，可先把框架验证干净；真实按键仍走 3.1.4–3.1.6 |
 
 ### 11.5 下次继续的三个入口
 
