@@ -19,7 +19,7 @@ static ssize_t press_store(struct device *dev, struct device_attribute *attr,
 	if (ret)
 		return ret;
 
-	input_report_key(inkey_dev, KEY_ENTER, val ? 1 : 0);
+	input_report_key(inkey_dev, KEY_A, val ? 1 : 0);
 	input_sync(inkey_dev);		/* 必须：sync 之后事件才交付给 evdev */
 	press_count++;
 	return n;
