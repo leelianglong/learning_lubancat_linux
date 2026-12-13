@@ -175,11 +175,17 @@ static int labssd_remove(struct i2c_client *client)
 }
 
 static const struct of_device_id labssd_of_match[] = {
-	{ .compatible = "lubancat,labssd-x" },
+	{ .compatible = "lubancat,labssd" },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, labssd_of_match);
 
+/* 这张表让 /sys/bus/i2c/.../new_device 能按名字实例化，免重启调试用 */
+static const struct i2c_device_id labssd_id[] = {
+	{ "labssd", 0 },
+	{ }
+};
+MODULE_DEVICE_TABLE(i2c, labssd_id);
 
 static struct i2c_driver labssd_driver = {
 	.driver = {
@@ -188,6 +194,7 @@ static struct i2c_driver labssd_driver = {
 	},
 	.probe		= labssd_probe,
 	.remove		= labssd_remove,	/* 4.19：返回 int */
+	.id_table	= labssd_id,
 };
 module_i2c_driver(labssd_driver);
 
