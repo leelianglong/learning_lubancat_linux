@@ -5822,17 +5822,187 @@ $ ls /sys/bus/i2c/devices/ | grep 3-003c                ← 空
 
 **`UU` ↔ `3c` 的切换就是"驱动绑定/解绑"最直观的可视化**，比看 sysfs 软链还快。
 
-##### 3.2.8 四个观察实验（各 5 分钟，改驱动重编，不用重启）
+##### 3.2.8 四个观察实验（2026-12-13 实测，全部不用重启）
 
-| # | 改什么 | 期望现象 | 记住什么 |
+四个实验都在 `09_labssd` 上做，靠 `rmmod`/`insmod` + `new_device` 切换，**不用动 dts、不用重启**。它们分别拆掉“初始化、寻址、地址、匹配”四份契约。
+
+**先记三道闸门**——这轮最大的教训就出在这里：
+
+```text
+① 源码改了吗？    git diff --stat 有删除行
+② 真的重编了吗？  make 输出里有 CC [M] xxx.o        ← 只看 MODULEPOST/LD 不算
+③ 二进制变了吗？  md5sum 与上一版不同
+```
+
+任一条断掉，板上都不会有变化。**实测踩过**：`git restore` 把改动冲掉后，`make` 只打印 `MODPOST`/`LD [M]`，`md5sum` 一个字节没变，白测了一轮。
+
+每轮固定：
+
+```bash
+# WSL
+cd ~/lubancat-repo/code/my_drivers/09_labssd
+git restore labssd.c          # 回基线（只在这一步用它）
+# ……改一处……
+touch labssd.c && make 2>&1 | grep -E 'CC \[M\]|LD \[M\]'
+md5sum labssd.ko
+scp labssd.ko cat@192.168.1.13:/tmp/
+```
+
+```bash
+# 板上：重载脚本（含自动清屏）
+cat > /tmp/reload_labssd.sh <<'EOF'
+#!/bin/bash
+echo 0x3c | sudo tee /sys/bus/i2c/devices/i2c-3/delete_device >/dev/null 2>&1
+sudo rmmod labssd 2>/dev/null
+sudo dmesg -C
+sudo insmod /tmp/labssd.ko || exit 1
+echo labssd 0x3c | sudo tee /sys/bus/i2c/devices/i2c-3/new_device >/dev/null
+dmesg | tail -3
+sudo dd if=/dev/zero of=/dev/labssd bs=1024 count=1 2>/dev/null
+EOF
+chmod +x /tmp/reload_labssd.sh
+```
+
+##### ① 删掉电荷泵 `0x8D, 0x14` —— 通信全成功、屏幕全黑
+
+```c
+static const u8 ssd_init_seq[] = {
+	0xAE, 0xD5, 0x80, 0xA8, 0x3F, 0xD3, 0x00, 0x40,
+	/* 0x8D, 0x14,   ← 注释掉（电荷泵） */
+	0x20, 0x00, 0xA1, 0xC8, 0xDA, 0x12,
+	0x81, 0xCF, 0xD9, 0xF1, 0xDB, 0x40, 0xA4, 0xA6, 0xAF,
+};
+```
+
+实测：
+
+| 检查 | 结果 |
+|---|---|
+| `dmesg` | `probe ok`、**零报错** |
+| `/dev/labssd` | `crw-rw-rw- 10, 54` 正常 |
+| `dd bs=1024` | `rc=0`，1024 字节写入 |
+| **屏幕** | **全黑，写噪点也不变** |
+
+**为什么**：SSD1306 的 I2C 接口由 VDD（3.3V）供电，所以总线照常 ACK、寄存器照常写；但 OLED 面板需要 7.5V，由**电荷泵**从 VDD 升压。泵不开 → 面板无驱动电压 → GDDRAM 里写什么都没用。
+
+**这是“协议成功 ≠ 功能成功”的标准样本**：所有返回值都正常，内核不报任何错，只有肉眼能发现。
+
+##### ② 寻址模式改成页模式 `0x20, 0x02` —— 只有顶部一条在变
+
+```c
+	0x20, 0x02,   /* 0x00=水平寻址，0x02=页寻址 */
+```
+
+| 模式 | 写完 128 字节后 | `0x21`/`0x22` 窗口命令 |
+|---|---|---|
+| 水平 `0x00` | 列回卷 + **自动换页** | 有效 |
+| 页 `0x02` | 列回卷、**页指针不动** | **无效**（该模式不定义） |
+
+所以 `ssd_flush()` 里那 1024 字节在页模式下**反复覆盖第 0 页**，屏幕只有最上面 8 行会变。
+
+**实测时踩到一个混淆点**：第一次看到“第一行横线、下面全是随机黑白点”，以为是页模式写坏了——其实是**上一轮 `dd` 留下的 GDDRAM 内容**。OLED 显存**不掉电就不清**（只有被覆盖才变），页模式又不碰页 1–7，所以旧噪点全留着。
+
+干净做法：**先在水平模式下写全 0 清屏**，再切页模式，然后：
+
+| 操作 | 水平模式 | 页模式 |
+|---|---|---|
+| `dd bs=128`（一页） | 更新页 0 | 更新页 0 |
+| `dd bs=1024`（八页） | **八页全变** | **只有页 0 变** ← 关键证据 |
+
+##### ③ 用 8 位地址 `0x78` 实例化 —— `-ENXIO`
+
+不用改代码，只改 `new_device` 传的地址：
+
+```bash
+echo labssd 0x78 | sudo tee /sys/bus/i2c/devices/i2c-3/new_device
+```
+
+实测：
+
+```text
+labssd 3-0078: i2c write failed: -6 (want 26)
+labssd 3-0078: init sequence failed: -6
+i2c i2c-3: new_device: Instantiated device labssd at 0x78
+```
+
+| 信息 | 含义 |
+|---|---|
+| `-6` | `-ENXIO`：从机无应答（NAK） |
+| `want 26` | **1 控制字节 + 25 条初始化命令**（`ssd_init_seq` 正好 25 字节）——协议层自检，说明代码没错，是对端没人 |
+| 仍然 `Instantiated` | client 建成了，但 `probe` 失败——又一次“设备在、驱动没起来” |
+
+**为什么**：I2C 地址是 7 位。`0x3c` 左移一位才是总线上的 `0x78`；把 `0x78` 当 7 位地址用，就去访问另一台不存在的设备了。
+
+##### ④ 匹配规则：`id_table` 与 `of_match_table` 的“逗号后半段”兜底
+
+**这条实验一开始设计错了，值得完整记录**。
+
+最初的想法是“删掉 `labssd_id[]` → `new_device` 就不该匹配”。实测却**照样 probe ok**。读源码才明白，`i2c_core` 在 `of_node` 为 NULL 时会走一个兜底：
+
+```c
+static const struct of_device_id*
+i2c_of_match_device_sysfs(const struct of_device_id *matches, struct i2c_client *client)
+{
+	for (; matches->compatible[0]; matches++) {
+		if (sysfs_streq(client->name, matches->compatible))
+			return matches;
+
+		name = strchr(matches->compatible, ',');   /* ★ 取逗号后面那半段 */
+		if (!name) name = matches->compatible; else name++;
+
+		if (sysfs_streq(client->name, name))        /* ★ 拿它和 client->name 比 */
+			return matches;
+	}
+	return NULL;
+}
+```
+
+所以 `compatible = "lubancat,labssd"` 的**后半段就是 `labssd`**，和 `new_device` 传的名字一模一样 → 即便没有 `id_table`，`of_match_table` 也能把它匹配上。
+
+**改成两步式对照（这样才能单变量）**：
+
+| 步骤 | `compatible` | `id_table` | 名字 | 实测结果 | 说明 |
+|---|---|---|---|---|---|
+| 基线 | `lubancat,labssd` | 有 | `labssd` | probe ok | 兜底（后半段）也能匹配 |
+| ④-1 | **`lubancat,labssd-x`** | 有 | `labssd` | **probe ok** | 全串、后半段都不等 → **只剩 `id_table` 能匹配** |
+| ④-2 | `lubancat,labssd-x` | **删掉** | `labssd` | **不 probe** | 两套规则都落空 |
+
+④-2 的实测输出（只有一行，没有 `probe ok`）：
+
+```text
+[ 3684.757753] i2c i2c-3: new_device: Instantiated device labssd at 0x3c
+```
+
+再确认：
+
+```bash
+ls /sys/bus/i2c/devices/ | grep 3-003c      # 3-003c 存在（设备建了）
+ls -l /sys/bus/i2c/devices/3-003c/driver    # No such file（没有驱动绑定）
+ls /dev/labssd                              # 不存在（probe 没跑）
+```
+
+**要点**：
+
+- `of_match_table` 管 dts 来的设备，**但它的“逗号后半段”也对 sysfs 实例化的设备生效**；
+- `id_table` 管 `new_device`/`i2c_board_info` 这类按名字实例化的设备；
+- 两者有一个能对上就绑上，**都落空才静默不绑**——不报错、不打日志。
+
+> 这也是为什么 dts 里 `compatible` 建议写成 `"vendor,device"`：后半段能直接对上驱动名，兼容老式匹配。
+
+##### 四个实验一页总结
+
+| # | 破坏点 | 现象 | 首层失败位置 |
 |---|---|---|---|
-| ① | 删掉 `0x8D, 0x14`（电荷泵） | `probe ok` 但屏幕**全黑** | 初始化序列少一条就"成功但不亮" |
-| ② | 把 `0x20, 0x00`（水平模式）改成 `0x02`（页模式） | 画面错位/重复 | 寻址模式决定窗口命令怎么解释 |
-| ③ | `i2c_client` 地址写成 `0x78`（8 位写法） | probe 直接 `-ENXIO` | I2C 地址是 7 位 |
-| ④ | 去掉 `labssd_id[]` 这张表 | `new_device` 报 `Invalid argument` | 手动实例化靠 `id_table` 按名字匹配 |
+| ① | 电荷泵（初始化序列） | **通信全成功、屏幕全黑** | 功能层（不是协议层） |
+| ② | 寻址模式与窗口命令不配套 | 只有顶部 8 行在变 | 数据层（像素落错位置） |
+| ③ | 7 位地址写成 8 位 | `-ENXIO`，probe 失败 | 数据层（无 ACK） |
+| ④-1/④-2 | `id_table` | 设备在、驱动不认，**不报错** | 注册层（driver 没绑上） |
 
-> ② 做完记得改回来，否则后面的图案都会错位。
+三个本轮新增的经验：
 
+1. **`make` 没报错 ≠ 重编了**：只有 `MODPOST`+`LD` 说明用的是旧 `.o`，必须看到 `CC [M]`；
+2. **`md5sum` 是“源码真变了”的硬证据**：两版 md5 相同就别往下测；
+3. **GDDRAM 有状态**：OLED 显存不掉电不清，测“局部刷新”前必须先清屏，否则会把旧内容误判成新写入。
 ##### 3.2.9 常见报错
 
 | 现象 | 根因 | 处理 |
@@ -6500,6 +6670,8 @@ $ sudo ls /boot/dtb/overlay/
 
 | 2026-12-13 | **阶段 3.2 打通（I2C + SSD1306）**：I2C3 经 lab_i2c3.dtbo 使能（status=okay、/dev/i2c-3）；官方引脚表 SCL=针5、SDA=针3，内核侧 i2c3m0_xfer=GPIO1_A1/A0；i2cdetect -y 3 扫到 3c，i2cset 三条控制字写入返回 0。**更正旧说法**：4.19 的 drivers/auxdisplay/ 无 ssd1306.c，本板 CONFIG_FB_SSD1307 is not set，内核无可用 OLED 驱动。自写  9_labssd（i2c_driver + id_table + miscdevice + 初始化序列 + 水平寻址整屏刷新），用 **
 ew_device 免重启实例化**跑通：probe ok、/dev/labssd(10,54)、dd 1024 字节后屏幕变噪点；驱动绑定时 i2cdetect 显示 **UU**，delete_device 后回 3c |
+
+| 2026-12-13 | **3.2.8 四个观察实验完成**：① 去电荷泵 → `probe ok` 但全黑（通信成功≠功能成功）；② 页模式 → 只有顶部 8 行更新，且发现 GDDRAM 不掉电不清，旧噪点会误判；③ 用 `0x78` 8 位地址实例化 → `-ENXIO`，日志 `want 26`=1 控制字节+25 命令；④ **匹配规则更正**——删 `id_table` 仍能 probe，因为 `i2c_of_match_device_sysfs()` 会拿 `compatible` 逗号后半段兜底；改为两步对照（`compatible=lubancat,labssd-x`+有 id_table → probe ok；再删 id_table → 不 probe）。踩坑：`git restore` 冲掉改动后 `make` 只跑 MODPOST/LD、md5 不变，白测一轮 |
 
 ### 11.5 下次继续的三个入口
 
