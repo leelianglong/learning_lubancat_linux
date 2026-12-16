@@ -1,0 +1,32 @@
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/pinctrl/rockchip.h>
+
+/ {
+	fragment@0 {
+		target-path = "/";
+		__overlay__ {
+			lab_dht11: lab-dht11 {
+				compatible = "lubancat,lab-dht11";
+				status = "okay";
+				gpios = <&gpio3 RK_PB0 GPIO_ACTIVE_HIGH>;	/* 40pin 针 7 */
+				pinctrl-names = "default";
+				pinctrl-0 = <&lab_dht11_pin>;
+			};
+		};
+	};
+
+	fragment@1 {
+		target = <&pinctrl>;
+		__overlay__ {
+			lab_dht11 {
+				lab_dht11_pin: lab-dht11-pin {
+					/* GPIO3_B0 = 40pin 针 7；GPIO 功能 + 内部上拉 */
+					rockchip,pins = <3 RK_PB0 RK_FUNC_GPIO &pcfg_pull_up>;
+				};
+			};
+		};
+	};
+};
