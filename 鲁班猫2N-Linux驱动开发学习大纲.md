@@ -6455,6 +6455,23 @@ mode 3 : OK
 | ③ | 只写 1 字节、只读 1 字节、写 4096 | 全过 | `len` 的边界 |
 | ④ | `bits_per_word = 16`（需改程序） | 看是否支持 | 位宽不是随便设的，由从设备决定 |
 
+**① 的实测（2026-12-16，拔掉短接线后）**
+
+```console
+$ sudo ./spi_loop /dev/spidev3.0
+FAIL len=1    pat=0xFF speed=1000000   first mismatch @0: tx=ff rx=00
+FAIL len=1    pat=0x55 speed=1000000   first mismatch @0: tx=55 rx=00
+FAIL len=1    pat=0xAA speed=1000000   first mismatch @0: tx=aa rx=fb
+FAIL len=1    pat=inc  speed=1000000   first mismatch @0: tx=00 rx=be
+FAIL len=1    pat=rand speed=1000000   first mismatch @0: tx=a5 rx=ff
+FAIL len=2    pat=0x00 speed=1000000   first mismatch @0: tx=00 rx=ff
+...
+```
+
+两个细节：
+
+- `rx` 在 `00` / `ff` / `fb` / `be` 之间**乱跳**——MISO 悬空时读到的是浮空电平，每次采样都不一样；
+- **`len=1 pat=0x00` 那一项竟然“通过”了**（浮空恰好读到 0x00）。这就是为什么自测要 **13 种长度 × 6 种图案**：单一图案（尤其全 0）会产生**假 PASS**。
 ##### 3.3.8 内核侧 `spi_driver`（后续，未实测）
 
 本节用的是 `spidev`（用户态），还没写内核模块。若要像 `labssd` 那样写 `spi_driver`，步骤是：
