@@ -3075,6 +3075,60 @@ df -h /boot                                       # 空间仍应宽松（单个 
 - [ ] 会用 `fdtoverlay` 在主机上离线合并并反编译检查，不必每改一次都重启
 - [ ] 能列出 overlay 出错时的三种"静默失败"（label 不存在、`status` 没写、`Makefile` 没登记）
 
+##### 2.2.14 驱动开发的标准闭环：dts → dtbo → uEnv → reboot → ko → insmod
+
+到这里 2.2 的所有机制都见过了；把“一个新平台驱动从写 dts 到上板”的固定流程收成一条，后面 2.3～3.8 照抄即可。
+
+```text
+1. dts 源码         code/dts/xxx.dts
+2. 编译成 dtbo      cpp（若有 #include）→ dtc -@ -I dts -O dtb
+3. 拷进 /boot/dtb/overlay/
+4. uEnv 加一行      dtoverlay=/dtb/overlay/xxx.dtbo     ← 路径相对 /boot，不带 /boot
+5. reboot           让 U-Boot 在开机时把 overlay 叠上去
+6. 编译驱动         make（KDIR=~/lubancat/kernel, ARCH=arm64, CROSS_COMPILE=aarch64-linux-gnu-）
+7. scp 到板上       /tmp/xxx.ko
+8. insmod           dmesg 看 probe
+```
+
+**四个必记的细节**
+
+| # | 细节 | 为什么 |
+|---|---|---|
+| 1 | **第 5 步 reboot 之后才能 `scp` `.ko`**；`reboot` 会清 `/tmp` | `/tmp` 是 tmpfs，重启即清；正确顺序是“重启验证节点 → 再 scp `.ko` → insmod” |
+| 2 | uEnv 里写 **`/dtb/overlay/xxx.dtbo`**，**不带 `/boot`** | uEnv 的路径相对 `/boot` 分区根 |
+| 3 | 那行 **不能以 `#` 开头**；改前 `cp uEnv{,.bak}` | `#` 就是注释；改坏会开不了机 |
+| 4 | **只有改 dts 才要重启；之后改 `.c` 不用** | 节点已在树里；`rmmod` → 重编 → `scp` → `insmod` 即可（秒级） |
+
+**并不是每个实验都走这条流程**
+
+| 场景 | 走法 |
+|---|---|
+| 平台驱动（`labdrv`、`labdev`、`labkey`、`lab_gpio`、`lab-dht11`） | **overlay + 重启** |
+| 虚拟 input（`08_inkey`） | **不用**，代码创建 |
+| I2C 从设备调试（`labssd`） | 可不用 dts：`echo labssd 0x3c > /sys/bus/i2c/devices/i2c-3/new_device` |
+| SPI 回环（`spidev`） | 要 overlay 开 SPI3，但不用自己写驱动 |
+
+判断依据还是 2.2.3a：**设备必须有“硬件事实”的来源（dts / sysfs 注入 / 代码创建）**。
+
+**上板前先做一次离线预检**（省掉一半重启）：
+
+```bash
+fdtoverlay -i ~/lubancat/rk-kernel.dtb -o /tmp/merged.dtb xxx.dtbo
+```
+
+报 `Failed to find symbol` 就是 label 拼错了，别带着它上板。
+
+**每轮固定验证**
+
+```bash
+# 重启后
+ls /proc/device-tree/<节点名>              # 节点在不在
+grep -o '<兼容串>' /proc/device-tree/<节点名>/compatible
+sudo insmod /tmp/xxx.ko
+dmesg | tail -5                             # probe ok / 报错
+```
+
+一句话：**“编译 dtbo → 放 overlay 目录 → 改 uEnv → 重启验证节点 → 编译 ko → scp → insmod”**——最容易错的是“先 scp 还是先重启”和“路径带不带 `/boot`”。
 #### 步骤 2.3 platform 驱动（4 天）
 
 **目标**：实验 5 的 `labdrv` 只是"打印完就结束"，本节把它变成**真能用的驱动**——`probe` 里注册 `/dev` 节点、暴露 sysfs 属性、用 `devm_*` 管资源、支持同一 `compatible` 的多个节点。
