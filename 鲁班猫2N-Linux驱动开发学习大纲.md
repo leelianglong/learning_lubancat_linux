@@ -6212,7 +6212,7 @@ okay
 
 ##### 3.3.5 回环程序与实测（2026-12-16）
 
-源码在仓库 `code/spi/spi_loop.c`（本机 `~/lubancat-repo/code/spi/`），板上 `gcc` 编译：
+源码在仓库 `code/my_drivers/10_spi/spi_loop.c`（本机 `~/lubancat-repo/code/my_drivers/10_spi/`），板上 `gcc` 编译：
 
 ```bash
 gcc -O2 -Wall -o spi_loop spi_loop.c
@@ -7059,7 +7059,7 @@ ew_device 免重启实例化**跑通：probe ok、/dev/labssd(10,54)、dd 1024 �
 
 | 2026-12-13 | **3.2.8 四个观察实验完成**：① 去电荷泵 → `probe ok` 但全黑（通信成功≠功能成功）；② 页模式 → 只有顶部 8 行更新，且发现 GDDRAM 不掉电不清，旧噪点会误判；③ 用 `0x78` 8 位地址实例化 → `-ENXIO`，日志 `want 26`=1 控制字节+25 命令；④ **匹配规则更正**——删 `id_table` 仍能 probe，因为 `i2c_of_match_device_sysfs()` 会拿 `compatible` 逗号后半段兜底；改为两步对照（`compatible=lubancat,labssd-x`+有 id_table → probe ok；再删 id_table → 不 probe）。踩坑：`git restore` 冲掉改动后 `make` 只跑 MODPOST/LD、md5 不变，白测一轮 |
 
-| 2026-12-16 | **阶段 3.3 打通（SPI 回环）**：启用 `rk356x-lubancat-spi3-m1-overlay` → `/dev/spidev3.0`、`spi_master/spi3`、`status=okay`；40pin 针 19(MOSI)↔21(MISO) 回环；`code/spi/spi_loop.c` 78 例（13 长度 × 6 图案）+ 6 档速度（0.5–24 MHz）+ 4 种模式全过（pass=88 fail=0）。要点：SPI 无 ACK 故没有“扫描”；回环 4 模式全过是因为自发自收自洽，真从设备必须按手册选模式；24 MHz 在杜邦线上也过，但回环比真实器件宽容 |
+| 2026-12-16 | **阶段 3.3 打通（SPI 回环）**：启用 `rk356x-lubancat-spi3-m1-overlay` → `/dev/spidev3.0`、`spi_master/spi3`、`status=okay`；40pin 针 19(MOSI)↔21(MISO) 回环；`code/my_drivers/10_spi/spi_loop.c` 78 例（13 长度 × 6 图案）+ 6 档速度（0.5–24 MHz）+ 4 种模式全过（pass=88 fail=0）。要点：SPI 无 ACK 故没有“扫描”；回环 4 模式全过是因为自发自收自洽，真从设备必须按手册选模式；24 MHz 在杜邦线上也过，但回环比真实器件宽容 |
 
 ### 11.5 下次继续的三个入口
 
