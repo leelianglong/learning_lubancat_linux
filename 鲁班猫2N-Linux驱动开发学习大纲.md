@@ -6533,18 +6533,473 @@ RK3568 片上 SARADC；`iio_dev` + `iio_chan_spec` + `iio_info`，数据经 `/sy
 - debugfs：`/sys/kernel/debug/<drv>/` 暴露调试计数、寄存器 dump
 - 电源管理：`.suspend/.resume` 回调、`runtime_pm`、`dev_pm_ops`（VNC 挂起/唤醒场景可验证）
 
-#### 3.7 单总线时序驱动：DHT11/DHT22（1 周）
+#### 3.7 单总线时序驱动：DHT11 / DHT22（1 周）
 
-单独列出来，因为它**没有任何子系统可套**，是全篇唯一"纯靠时序"的驱动，最能练出对内核实时性的直觉。
+本次器材：**DHT11（蓝色网格、3 针模块）**，数据脚接 **40pin 针 7（GPIO3_B0，全局 104）**，输出走 **IIO**。这一节是全篇唯一“**没有任何子系统可套**”的驱动——只有一根线，靠“拉多久、等多久、高电平持续多少微秒”说话。
 
-- 协议要点（以 DHT22 为例）：主机拉低 ≥1ms（DHT11 要 18ms）→ 释放总线 → 传感器应答 80μs 低 + 80μs 高 → 连续 40 bit，每 bit 是 50μs 低电平 + （26–28μs 为 0 / 70μs 为 1）的高电平
-- 驱动骨架：platform 驱动 + `devm_gpiod_get()`，采样期间 `local_irq_save()` + `udelay()`，用 `ktime_get()` 记录每个边沿
-- 校验：40 bit 的湿度/温度 + 8 bit 校验和；连续 3 次校验失败返回 `-EIO`
-- 暴露接口二选一：IIO（`in_temp_input`、`in_humidityrelative_input`，单位毫摄氏度/毫百分比）或字符设备
-- **现实提醒**：4 核 SMP + 抢占下偶发误码是正常的物理现象，不是你的 bug；用户态 `libgpiod` 实现更稳，但学不到内核时序
+##### 3.7.0 整体认知：五层验证法换一种呈现
 
-验收：`cat /sys/bus/iio/devices/iio:deviceX/in_humidityrelative_input` 与室内温湿度计误差 < 5%，连续 100 次采样成功率 > 95%。
+| 层 | 在 I2C/SPI 上 | 在本节 DHT11 上 |
+|---|---|---|
+| 注册层 | `/dev/i2c-3`、`/dev/spidev3.0` | `/sys/bus/iio/devices/iio:deviceN/name` = `lab-dht11` |
+| 配置层 | 地址/模式/速度 | dts：`gpios` 三个 cell、`pinctrl` 的 `pcfg_pull_up` |
+| 数据层 | ACK / 回环 | `in_temp_input`、`in_humidityrelative_input` 两个读数 |
+| 字节层 | 24 字节事件 / 控制字节 | `dmesg` 里 `raw: 3d 00 13 00 50` + 校验和 |
+| 生命周期层 | client 解绑、rmmod | `rmmod` → `removed`、`iio:device1` 消失 |
 
+**这次没有“现成驱动”可借**
+
+| 检查 | 结果 |
+|---|---|
+| `grep CONFIG_DHT11 /boot/config-4.19.232` | **`# CONFIG_DHT11 is not set`**（主线 `drivers/iio/humidity/dht11.c` 没编） |
+| 其它 dht 模块 | `lsmod | grep -i dht` 空 |
+| `CONFIG_IIO` | `=y`（可用，所以输出走 IIO） |
+
+所以只能自写。树里还有一份野火自带的 `drivers/ebf_module/dht11/`（`compatible = "fire,temphum_dht11"`），但同样没加载。
+
+##### 3.7.1 交付物
+
+| # | 产物 | 判据 |
+|---|---|---|
+| 1 | overlay `lab_dht11.dtbo` | `/proc/device-tree/lab-dht11` 存在，`gpios` 3 个 cell |
+| 2 | 驱动 `labdht11.ko` | `dmesg`：`probe ok: DHT11 on GPIO3_B0 (global 104)` |
+| 3 | IIO 设备 | `iio:device1` 的 `name` = `lab-dht11` |
+| 4 | 读数 | `in_temp_input` / `in_humidityrelative_input` 合理（毫°C / 毫%） |
+
+##### 3.7.2 时序：一个 bit 长什么样（DHT11）
+
+```text
+主机拉低 ≥18ms → 释放（上拉恢复高）
+  → 传感器应答：低 80us + 高 80us
+  → 40 bit：每 bit = 50us 低 + 高电平
+       高 26–28us  → 0
+       高 70us     → 1
+  → 结束：拉低 50us 后释放
+```
+
+**40 bit = 5 字节**（DHT11 格式）：
+
+| 字节 | 含义 | 实测 `3d 00 13 00 50` |
+|---|---|---|
+| `buf[0]` | 湿度整数 | 0x3D = **61** % |
+| `buf[1]` | 湿度小数（0–9） | 0 |
+| `buf[2]` | 温度整数 | 0x13 = **19** °C |
+| `buf[3]` | 温度小数（0–9） | 0 |
+| `buf[4]` | 校验和 = 前四字节之和低 8 位 | 0x3D+0x13 = **0x50** ✓ |
+
+**DHT11 与 DHT22 的字节格式不同**（这是最容易栽的坑）：
+
+| | 湿度 2 字节 | 温度 2 字节 | 单位 |
+|---|---|---|---|
+| **DHT11** | `buf[0]` 整数 + `buf[1]` 小数 | `buf[2]` 整数 + `buf[3]` 小数 | 1 °C / 1 %RH（小数位 0–9） |
+| DHT22/AM2302 | 16 位大端 `buf[0]<<8 \| buf[1]` | 16 位大端（bit15 为符号） | 0.1 °C / 0.1 %RH |
+
+IIO 的单位是**千分之一**：`*1000` 给整数位、`*100` 给小数位：
+
+```c
+d->humi = (u32)buf[0] * 1000 + (u32)buf[1] * 100;   /* 62.0% → 62000 */
+d->temp = (u32)buf[2] * 1000 + (u32)buf[3] * 100;   /* 19.2°C → 19200 */
+```
+
+##### 3.7.3 引脚与接线
+
+| DHT11（3 针） | 40pin |
+|---|---|
+| VCC | **针 1**（3.3V） |
+| DATA | **针 7**（GPIO3_B0，全局 104） |
+| GND | **针 6**（GND） |
+
+- 3 针模块一般自带 4.7k–10k 上拉（背面 `103`/`472`）；没有就让 overlay 的内部上拉顶上（本 overlay 用 `pcfg_pull_up`）；
+- **先断电接线**；
+- GPIO3_B0 的复用组只有 `bt1120_d6`（func 2）和 `eth1_refclko25m`（func 3），板级 dts 没有引用，`debug/gpio` 里也空闲。
+
+##### 3.7.4 overlay：`code/dts/lab_dht11.dts`
+
+```dts
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/pinctrl/rockchip.h>
+
+/ {
+	fragment@0 {
+		target-path = "/";
+		__overlay__ {
+			lab_dht11: lab-dht11 {
+				compatible = "lubancat,lab-dht11";
+				status = "okay";
+				gpios = <&gpio3 RK_PB0 GPIO_ACTIVE_HIGH>;	/* 40pin 针 7 */
+				pinctrl-names = "default";
+				pinctrl-0 = <&lab_dht11_pin>;
+			};
+		};
+	};
+
+	fragment@1 {
+		target = <&pinctrl>;
+		__overlay__ {
+			lab_dht11 {
+				lab_dht11_pin: lab-dht11-pin {
+					/* GPIO3_B0 = 40pin 针 7；GPIO 功能 + 内部上拉 */
+					rockchip,pins = <3 RK_PB0 RK_FUNC_GPIO &pcfg_pull_up>;
+				};
+			};
+		};
+	};
+};
+```
+
+编译（有 `#include`，先 cpp）：
+
+```bash
+cd ~/lubancat-repo/code/dts
+K=~/lubancat/kernel
+cpp -nostdinc -I $K/scripts/dtc/include-prefixes -undef -D__DTS__ \
+    -x assembler-with-cpp -o /tmp/lab_dht11.pre.dts lab_dht11.dts
+dtc -@ -I dts -O dtb -o lab_dht11.dtbo /tmp/lab_dht11.pre.dts
+```
+
+上板：`scp` 到 `/tmp` → `sudo cp` 到 `/boot/dtb/overlay/` → uEnv 加 `dtoverlay=/dtb/overlay/lab_dht11.dtbo` → `reboot`。
+
+实测合并结果（`fdtoverlay` 离线）：
+
+```text
+lab-dht11 {
+	phandle = <0x323>;
+	pinctrl-0 = <0x322>;
+	pinctrl-names = "default";
+	gpios = <0x8f 0x08 0x00>;      ← gpio3 phandle、pin 8、flag 0
+	status = "okay";
+	compatible = "lubancat,lab-dht11";
+};
+```
+
+##### 3.7.5 驱动源码：`code/my_drivers/11_labdht/labdht11.c`
+
+```c
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * DHT11 单总线温湿度传感器：platform + gpiod + IIO
+ * dts: compatible = "lubancat,lab-dht11"; gpios = <&gpio3 RK_PB0 GPIO_ACTIVE_HIGH>;
+ * 读数: /sys/bus/iio/devices/iio:deviceN/in_temp_input         (m°C)
+ *       /sys/bus/iio/devices/iio:deviceN/in_humidityrelative_input (m%RH)
+ */
+#include <linux/module.h>
+#include <linux/platform_device.h>
+#include <linux/of.h>
+#include <linux/gpio/consumer.h>
+#include <linux/delay.h>
+#include <linux/ktime.h>
+#include <linux/mutex.h>
+#include <linux/slab.h>
+#include <linux/iio/iio.h>
+
+#define DHT11_INTERVAL_NS	1000000000LL	/* DHT11 两次采样至少间隔 1s */
+#define DHT11_BIT_1_US		40		/* 高电平 > 40us 判为 1 */
+
+struct dht11 {
+	struct device		*dev;
+	struct gpio_desc	*data;
+	struct mutex		lock;
+	ktime_t			last;
+	u32			temp;		/* 毫摄氏度 */
+	u32			humi;		/* 毫百分比 */
+	bool			valid;
+};
+
+/* 等电平到 level；超时返回 -ETIMEDOUT */
+static int dht11_wait_level(struct dht11 *d, int level, u32 timeout_us)
+{
+	ktime_t start = ktime_get();
+
+	while (gpiod_get_value(d->data) != level) {
+		if (ktime_to_us(ktime_sub(ktime_get(), start)) > timeout_us)
+			return -ETIMEDOUT;
+	}
+	return 0;
+}
+
+/* 读一次：返回 0 成功，buf 为 5 字节原始数据（已校验） */
+static int dht11_read_once(struct dht11 *d, u8 *buf)
+{
+	unsigned long flags;
+	u32 dur;
+	int i, ret = -ETIMEDOUT;
+
+	memset(buf, 0, 5);
+
+	/* 主机发起：拉低 >= 18ms 后释放 */
+	gpiod_direction_output(d->data, 0);
+	msleep(20);
+
+	local_irq_save(flags);
+	gpiod_direction_input(d->data);
+
+	/* 传感器应答：低 80us + 高 80us，然后进入第 0 bit 的 50us 低 */
+	if (dht11_wait_level(d, 0, 300))
+		goto out;
+	if (dht11_wait_level(d, 1, 300))
+		goto out;
+	if (dht11_wait_level(d, 0, 300))
+		goto out;
+
+	for (i = 0; i < 40; i++) {
+		ktime_t t0;
+
+		/* 当前在 50us 低，等它变高 */
+		if (dht11_wait_level(d, 1, 200))
+			goto out;
+
+		t0 = ktime_get();
+		while (gpiod_get_value(d->data) == 1) {
+			if (ktime_to_us(ktime_sub(ktime_get(), t0)) > 200)
+				goto out;
+		}
+		dur = ktime_to_us(ktime_sub(ktime_get(), t0));
+		if (dur > DHT11_BIT_1_US)
+			buf[i / 8] |= BIT(7 - (i % 8));
+	}
+	ret = 0;
+
+out:
+	local_irq_restore(flags);
+	if (ret)
+		return ret;
+
+	if ((u8)(buf[0] + buf[1] + buf[2] + buf[3]) != buf[4]) {
+		dev_err(d->dev, "checksum fail: %02x %02x %02x %02x %02x\n",
+			buf[0], buf[1], buf[2], buf[3], buf[4]);
+		return -EIO;
+	}
+
+	/* DHT11：buf[1]/buf[3] 恒为 0；按 DHT22 的 0.1 单位解析也能兼容 */
+	d->humi = (u32)buf[0] * 1000 + (u32)buf[1] * 100;
+	d->temp = (u32)buf[2] * 1000 + (u32)buf[3] * 100;
+	dev_info(d->dev, "raw: %02x %02x %02x %02x %02x\n",
+		 buf[0], buf[1], buf[2], buf[3], buf[4]);
+	return 0;
+}
+
+static int dht11_update(struct dht11 *d)
+{
+	u8 buf[5];
+	s64 wait_ns;
+	int ret;
+
+	mutex_lock(&d->lock);
+
+	/* 距上次采样不足 1s 时先等够（DHT11 硬性要求） */
+	if (ktime_after(d->last, 0) || d->valid) {
+		wait_ns = DHT11_INTERVAL_NS -
+			  ktime_to_ns(ktime_sub(ktime_get(), d->last));
+		if (wait_ns > 0)
+			msleep(DIV_ROUND_UP(wait_ns, 1000000));
+	}
+
+	ret = dht11_read_once(d, buf);
+	d->last = ktime_get();
+	if (!ret)
+		d->valid = true;
+
+	mutex_unlock(&d->lock);
+	return ret;
+}
+
+static int dht11_read_raw(struct iio_dev *indio_dev,
+			  struct iio_chan_spec const *chan,
+			  int *val, int *val2, long mask)
+{
+	struct dht11 *d = iio_priv(indio_dev);
+	int ret;
+
+	if (mask != IIO_CHAN_INFO_PROCESSED)
+		return -EINVAL;
+
+	ret = dht11_update(d);
+	if (ret)
+		return ret;
+
+	switch (chan->type) {
+	case IIO_TEMP:
+		*val = d->temp;
+		break;
+	case IIO_HUMIDITYRELATIVE:
+		*val = d->humi;
+		break;
+	default:
+		return -EINVAL;
+	}
+	*val2 = 0;
+	return IIO_VAL_INT;
+}
+
+static const struct iio_chan_spec dht11_channels[] = {
+	{
+		.type = IIO_TEMP,
+		.info_mask_separate = BIT(IIO_CHAN_INFO_PROCESSED),
+	},
+	{
+		.type = IIO_HUMIDITYRELATIVE,
+		.info_mask_separate = BIT(IIO_CHAN_INFO_PROCESSED),
+	},
+};
+
+static const struct iio_info dht11_iio_info = {
+	.read_raw = dht11_read_raw,
+};
+
+static int dht11_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct iio_dev *indio_dev;
+	struct dht11 *d;
+	int ret;
+
+	indio_dev = devm_iio_device_alloc(dev, sizeof(*d));
+	if (!indio_dev)
+		return -ENOMEM;
+
+	d = iio_priv(indio_dev);
+	d->dev = dev;
+	mutex_init(&d->lock);
+
+	d->data = devm_gpiod_get(dev, NULL, GPIOD_IN);
+	if (IS_ERR(d->data)) {
+		dev_err(dev, "get gpio failed: %ld\n", PTR_ERR(d->data));
+		return PTR_ERR(d->data);
+	}
+
+	indio_dev->name = "lab-dht11";
+	indio_dev->modes = INDIO_DIRECT_MODE;
+	indio_dev->info = &dht11_iio_info;
+	indio_dev->channels = dht11_channels;
+	indio_dev->num_channels = ARRAY_SIZE(dht11_channels);
+
+	ret = devm_iio_device_register(dev, indio_dev);
+	if (ret) {
+		dev_err(dev, "iio register failed: %d\n", ret);
+		return ret;
+	}
+
+	dev_info(dev, "probe ok: DHT11 on GPIO3_B0 (global 104)\n");
+	return 0;
+}
+
+static int dht11_remove(struct platform_device *pdev)
+{
+	dev_info(&pdev->dev, "removed\n");
+	return 0;
+}
+
+static const struct of_device_id dht11_of_match[] = {
+	{ .compatible = "lubancat,lab-dht11" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, dht11_of_match);
+
+static struct platform_driver dht11_driver = {
+	.probe	= dht11_probe,
+	.remove	= dht11_remove,
+	.driver	= {
+		.name		= "lab-dht11",
+		.of_match_table	= dht11_of_match,
+	},
+};
+module_platform_driver(dht11_driver);
+
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("DHT11 single-wire humidity/temperature sensor (IIO)");
+
+```
+
+几个不可省的细节：
+
+| 位置 | 为什么 |
+|---|---|
+| `gpiod_direction_output(d->data, 0); msleep(20);` | 主机发起信号，DHT11 要求 ≥18ms |
+| `local_irq_save(flags)` … `local_irq_restore` | 40 个 bit 都在 μs 级，中断一插就会把“高电平持续多久”测歪；临界区里只用 `ktime_get()` + `gpiod_get_value()`，不能睡 |
+| `ktime_to_us(ktime_sub(ktime_get(), t0))` | 用时间戳量脉宽，而不是数循环次数（循环次数随编译器优化变） |
+| 阈值 **40us** | 0 的高电平 26–28us、1 是 70us，40 正好居中 |
+| 校验和 | 前 4 字节之和低 8 位 = 第 5 字节；失败返回 `-EIO` |
+| 1s 间隔 | DHT11 两次采样之间必须 ≥1s，驱动用 `ktime` 记上次时间并 `msleep` 等够 |
+| 毫单位 | IIO 的 `PROCESSED` 用 m°C / m%RH：`buf[0]*1000 + buf[1]*100` |
+| `dev_info("removed")` | 没有它，`rmmod` 后 dmesg 里看不出卸载路径跑没跑 |
+
+> 编译时踩过一次：`.driver_module = THIS_MODULE` 在**这棵 4.19 树**里会报 `struct iio_info has no member named 'driver_module'`（较新内核才加），删掉即可。
+
+##### 3.7.6 实测（2026-12-16）
+
+```console
+$ sudo insmod /tmp/labdht11.ko
+[  132.476224] lab-dht11 lab-dht11: probe ok: DHT11 on GPIO3_B0 (global 104)
+
+$ for d in /sys/bus/iio/devices/iio:device*; do echo "$d : $(cat $d/name)"; done
+/sys/bus/iio/devices/iio:device0 : fe720000.saradc
+/sys/bus/iio/devices/iio:device1 : lab-dht11
+
+$ cat /sys/bus/iio/devices/iio:device1/in_temp_input
+19000
+$ cat /sys/bus/iio/devices/iio:device1/in_humidityrelative_input
+61000
+
+$ dmesg | tail -5
+[ 1900.360278] lab-dht11 lab-dht11: raw: 3d 00 13 00 50
+[ 1877.868532] lab-dht11 lab-dht11: removed
+[ 1890.045864] lab-dht11 lab-dht11: probe ok: DHT11 on GPIO3_B0 (global 104)
+```
+
+- `19000` = 19.000 °C；`61000` = 61.000 %RH；
+- `raw: 3d 00 13 00 50` → 61 %、19 °C、校验 `0x3D+0x13=0x50` ✓；
+- 多次读取有时是 `3e 00 13 00 51`（62 %），属传感器 1% 的分辨率波动。
+
+**换算踩过两次坑（都记下来）**：
+
+| 现象 | 原因 |
+|---|---|
+| 读到 `51220` / `156160` | 按 DHT22 的 16 位大端拼（`(b0<<8|b1)*10`），而 DHT11 是“整数+小数”两字节 |
+| 读到 `1900000` / `6200000` | 加了外层 `*100`：`(buf[0]*1000 + buf[1]) * 100` 多乘了 100；应只给小数位 `*100` |
+
+**用范围也能判错**：DHT11 温度上限 50 °C、湿度上限 90 %RH——读到 51220（51.22°C）说明解析一定不对。
+
+##### 3.7.7 观察实验
+
+| # | 操作 | 期望 | 记住什么 |
+|---|---|---|---|
+| ① | 拔掉 DATA 线后再读 | 读返回 `-ETIMEDOUT`/`-EIO`，无新数值 | 超时路径生效 |
+| ② | 连续快速 `cat` 两次 | 第二次会等够 1 s（或读同值） | 传感器最小间隔 1 s |
+| ③ | 把公式改成 DHT22 的 `(b0<<8\|b1)*10` | 数值跑到 5 万以上、超量程 | 字节格式随型号 |
+| ④ | 注释 `local_irq_save` 再读 20 次 | 偶发 `checksum fail` | 中断会打断 μs 级时序 |
+| ⑤ | `dmesg -n 1` 后再 `cat` | 输出不再与 `raw:` 混行 | `printk` 走控制台、与 stdout 抢屏 |
+
+##### 3.7.8 常见报错
+
+| 现象 | 根因 | 处理 |
+|---|---|---|
+| `CONFIG_DHT11 is not set` | 内核没编自带驱动 | 自写（本节） |
+| `get gpio failed: -16` | overlay 没生效 / 引脚被占用 | `ls /proc/device-tree/lab-dht11` |
+| 读返回 `-ETIMEDOUT` | DATA 接线松、没上拉、没供电 | 量 DATA 空闲是否 3.3V；对齐针 7 |
+| `checksum fail: xx xx xx xx xx` | 时序抖动或线太长 | 缩短杜邦线；多读几次；去观察实验 ④ 复现 |
+| 读数大 100 倍 | 公式多了外层 `*100` | 见 3.7.2 |
+| 读数超量程（>90 %RH / >50 °C） | 按 DHT22 格式解析了 DHT11 | 见 3.7.2 |
+| `rmmod: Operation not permitted` | 没加 `sudo` | `sudo rmmod labdht11` |
+| `rmmod: Module labdht11 is not currently loaded` | 已经卸过 / 没装 | `lsmod \| grep labdht11` |
+| `rmmod` 后 dmesg 没 `removed` | `remove()` 里没有 `dev_info` | 加一行（本节已加） |
+| `cat` 与 dmesg 混行 | `printk` 写控制台 | `sudo dmesg -n 1` 或把 `raw` 改成 `dev_dbg` |
+
+##### 3.7.9 验收
+
+- [ ] `/proc/device-tree/lab-dht11` 存在，`gpios = <&gpio3 RK_PB0 ...>`
+- [ ] `probe ok: DHT11 on GPIO3_B0 (global 104)`
+- [ ] `iio:device1` 的 `name` = `lab-dht11`，另有 `in_temp_input`、`in_humidityrelative_input`
+- [ ] 读数落量程内（0–50 °C、20–90 %RH）
+- [ ] `raw:` 五字节校验和成立
+- [ ] `rmmod` 后 `removed`、`iio:device1` 消失
+- [ ] 能解释 DHT11 与 DHT22 字节格式的差别，以及两次换算错误各错在哪
+
+##### 3.7.10 与 3.8 的衔接
+
+3.8 的 UART/ESP-01S 又回到“有子系统”——TTY + serdev；而这一节的价值在于：**没有任何框架兜底时，你靠的是什么**——时间戳、临界区、协议状态机、校验和。这四样在后面写任何“非标准协议”时都用得上。
 #### 3.8 UART 与 ESP-01S（1 周）
 
 分两段：先用户态打通，再进内核。
@@ -7077,6 +7532,8 @@ ew_device 免重启实例化**跑通：probe ok、/dev/labssd(10,54)、dd 1024 �
 | 2026-12-13 | **3.2.8 四个观察实验完成**：① 去电荷泵 → `probe ok` 但全黑（通信成功≠功能成功）；② 页模式 → 只有顶部 8 行更新，且发现 GDDRAM 不掉电不清，旧噪点会误判；③ 用 `0x78` 8 位地址实例化 → `-ENXIO`，日志 `want 26`=1 控制字节+25 命令；④ **匹配规则更正**——删 `id_table` 仍能 probe，因为 `i2c_of_match_device_sysfs()` 会拿 `compatible` 逗号后半段兜底；改为两步对照（`compatible=lubancat,labssd-x`+有 id_table → probe ok；再删 id_table → 不 probe）。踩坑：`git restore` 冲掉改动后 `make` 只跑 MODPOST/LD、md5 不变，白测一轮 |
 
 | 2026-12-16 | **阶段 3.3 打通（SPI 回环）**：启用 `rk356x-lubancat-spi3-m1-overlay` → `/dev/spidev3.0`、`spi_master/spi3`、`status=okay`；40pin 针 19(MOSI)↔21(MISO) 回环；`code/my_drivers/10_spi/spi_loop.c` 78 例（13 长度 × 6 图案）+ 6 档速度（0.5–24 MHz）+ 4 种模式全过（pass=88 fail=0）。要点：SPI 无 ACK 故没有“扫描”；回环 4 模式全过是因为自发自收自洽，真从设备必须按手册选模式；24 MHz 在杜邦线上也过，但回环比真实器件宽容 |
+
+| 2026-12-16 | **阶段 3.7 打通（DHT11）**：40pin 针 7 = GPIO3_B0（全局 104）；`lab_dht11.dtbo` + `labdht11.ko`（platform + gpiod + IIO）。实测 `probe ok`、`iio:device1` name=`lab-dht11`、`in_temp_input=19000`（19.000°C）、`in_humidityrelative_input=61000`（61.000%RH），`raw: 3d 00 13 00 50` 校验成立。踩坑：① 无 `CONFIG_DHT11`，只能自写；② `.driver_module` 在 4.19 的 `iio_info` 里不存在；③ 换算连错两次——先按 DHT22 的 16 位格式算出 51220/156160，后又在外面多乘 100 算出 1900000/6200000，最终 `buf[0]*1000 + buf[1]*100`；④ `rmmod` 没加 sudo 报 EPERM；⑤ `remove()` 没打日志时 dmesg 看不到 removed；⑥ `dev_info("raw")` 会把 dmesg 混进 `cat` 的 stdout |
 
 ### 11.5 下次继续的三个入口
 

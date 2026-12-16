@@ -94,8 +94,10 @@ out:
 	}
 
 	/* DHT11：buf[1]/buf[3] 恒为 0；按 DHT22 的 0.1 单位解析也能兼容 */
-	d->humi = ((u32)buf[0] << 8 | buf[1]) * 10;
-	d->temp = ((u32)buf[2] << 8 | buf[3]) * 10;
+	d->humi = (u32)buf[0] * 1000 + (u32)buf[1] * 100;
+	d->temp = (u32)buf[2] * 1000 + (u32)buf[3] * 100;
+	dev_info(d->dev, "raw: %02x %02x %02x %02x %02x\n",
+		 buf[0], buf[1], buf[2], buf[3], buf[4]);
 	return 0;
 }
 
@@ -206,6 +208,7 @@ static int dht11_probe(struct platform_device *pdev)
 
 static int dht11_remove(struct platform_device *pdev)
 {
+	dev_info(&pdev->dev, "removed\n");
 	return 0;
 }
 
