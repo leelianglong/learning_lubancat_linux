@@ -7056,7 +7056,7 @@ $ dmesg | tail -5
 3.8 的 UART/ESP-01S 又回到“有子系统”——TTY + serdev；而这一节的价值在于：**没有任何框架兜底时，你靠的是什么**——时间戳、临界区、协议状态机、校验和。这四样在后面写任何“非标准协议”时都用得上。
 #### 3.8 UART 与 ESP-01S（1 周）
 
-分两段：先用户态打通，再进内核。**2026-12-17：UART3_M1 启用与回环已实测通过；第一次接 ESP-01S 时用板载 3.3V 给它供电，把板子拖掉网（见纪实第十八章），改用独立 3.3V 后继续。AT 握手、ATE0、AT+GMR 已通（AT 1.7.4.0，见 3.8.2）；WiFi 已连上并拿到 STAIP 192.168.1.15，TCP 发送段进行中。**
+分两段：先用户态打通，再进内核。**2026-12-17：UART3_M1 启用与回环已实测通过；第一次接 ESP-01S 时用板载 3.3V 给它供电，把板子拖掉网（见纪实第十八章），改用独立 3.3V 后继续。AT 握手、ATE0、AT+GMR 已通（AT 1.7.4.0，见 3.8.2）；WiFi 已连（STAIP 192.168.1.15），TCP 发送也通过（PC 收到 `RECV: hello from esp01s`）。用户态段全部通过；内核 serdev 段见 3.8.6，未做。**
 
 ##### 3.8.0 先把引脚方案定对：选 `uart3-m1`，不是 `uart3-m0`
 
@@ -7113,7 +7113,7 @@ printf 'loop-uart3\r\n' | sudo tee /dev/ttyS3 > /dev/null
 
 终端 A 收到 `loop-uart3` 原样回显（实测确认收到），`timeout` 20 秒后退出是正常的。期望字节：`6c 6f 6f 70 2d 75 61 72 74 33 0d 0a`。回环通过说明 **overlay/pinctrl/UART 驱动/tty/termios** 这条链全对。
 
-##### 3.8.2 接 ESP-01S 与 AT 握手（2026-12-17，进行中）
+##### 3.8.2 接 ESP-01S 与 AT 握手（2026-12-17）
 
 ESP-01S 改用**独立 3.3V**供电：VCC 和 EN/CH_PD 都接独立 3.3V，GND 与板子 40pin 针 6 共地；ESP TX → 针 10，ESP RX → 针 8。板子 40pin 的 3.3V（针 1/17）不再给 ESP 用。之前用板载 3.3V 供电的掉网经过见纪实第十八章。
 
@@ -7166,11 +7166,86 @@ OK
 - ESP8266 走 `AT+CWMODE=1`（Station），连的是 **2.4GHz** 热点；`AT+CWJAP` 可能要十几秒，必须等到 `WIFI GOT IP` 才算真正拿到地址；
 - 实测 ESP-01S 的 STAIP = **192.168.1.15**，STAMAC = **8c:aa:b5:cf:30:08**，和板子/PC 同一个 `192.168.1.0/24` 局域网。
 
+##### 3.8.3 TCP 发送实测（2026-12-17）
+
+PC（Windows，地址 `192.168.1.10`）先开 8080 端口监听：
+
+```powershell
+$listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Any, 8080)
+$listener.Start()
+"listening on 0.0.0.0:8080 ..."
+$client = $listener.AcceptTcpClient()
+$reader = [System.IO.StreamReader]::new($client.GetStream())
+"client: $($client.Client.RemoteEndPoint)"
+"RECV: " + $reader.ReadLine()
+```
+
+第一次运行 Windows 防火墙会弹窗，需要允许专用网络；如果被拦了，用管理员 PowerShell 补一条规则：
+
+```powershell
+New-NetFirewallRule -DisplayName "ESP-01S TCP 8080" -Direction Inbound -Protocol TCP -LocalPort 8080 -Action Allow
+```
+
+板子终端 A（实时看）：`sudo timeout 180 cat -v /dev/ttyS3`。终端 B：
+
+```bash
+printf 'AT+CIPMUX=0\r\n' | sudo tee /dev/ttyS3 > /dev/null
+printf 'AT+CIPSTART="TCP","192.168.1.10",8080\r\n' | sudo tee /dev/ttyS3 > /dev/null
+```
+
+`AT+CIPMUX=0` 是单连接；`AT+CIPSTART` 应返回 `CONNECT`、`OK`（IP/端口按你 PC 的实际值填）。
+
+```bash
+printf 'AT+CIPSEND=19\r\n' | sudo tee /dev/ttyS3 > /dev/null
+# 等终端 A 出现 ">" 提示符，再发下面这 19 个字节
+printf 'hello from esp01s\r\n' | sudo tee /dev/ttyS3 > /dev/null
+```
+
+`19` 必须等于实际发送的字节数：`hello from esp01s` 17 字节 + `\r\n` 2 字节 = 19；可用 `printf 'hello from esp01s\r\n' | wc -c` 核对。终端 A 会看到 `Recv 19 bytes`、`SEND OK`；PC 的 PowerShell 窗口打印（实测）：
+
+```text
+listening on 0.0.0.0:8080 ...
+client: 192.168.1.15:14846
+RECV: hello from esp01s
+```
+
+PC 上的 `client` 是 ESP-01S 的 STAIP 和它的临时源端口。最后关闭连接：
+
+```bash
+printf 'AT+CIPCLOSE\r\n' | sudo tee /dev/ttyS3 > /dev/null
+```
+
+**用户态段到这里全部通过**：overlay → `/dev/ttyS3` → 回环 → AT → WiFi → TCP。
+
+##### 3.8.4 常见报错
+
+| 现象 | 根因 | 处理 |
+|---|---|---|
+| `/dev/ttyS3` 不存在 | overlay 没启用，或错用了 `uart3-m0` | 用 `uart3-m1`；过滤 uEnv 的有效 dtoverlay 行只应有一行 uart；重启 |
+| 回环无数据 | 没短接 8↔10 / 没做 `stty` / `cat` 没开 | 确认针号；`stty` 再发；同一时间只留一个 `cat` |
+| 一接 ESP 就 SSH 断、`ip a` 全 NO-CARRIER | ESP 的 VCC 接了板子 3.3V，把 3.3V 轨拖垮 | 改独立 3.3V（≥300 mA）+ 共地；EN 也接这路（纪实第十八章） |
+| ESP 反复 `ready` / AT 没回应 | 电源带不动、TX/RX 没交叉、EN 没拉高 | 量 3.3V；查 EN；ESP TX→针 10，ESP RX→针 8 |
+| AT 回 `ERROR` | 不是大写、没以 `\r\n` 结尾、固件不支持 | 用大写 + `\r\n`；`AT+GMR` 看固件（本板 AT 1.7.4） |
+| `hexdump -C` 半天不显示 | 它等凑满 16 字节或 EOF 才输出 | 实时看用 `cat -v`；`hexdump` 只用于最后留档 |
+| `AT+CIPSTART` 超时 / ERROR | PC 监听没开、Windows 防火墙、IP 不对 | 管理员加 8080 入站规则；`ipconfig` 确认 PC 是 192.168.1.10 |
+| `AT+CIPSEND` 后 `SEND FAIL` | 长度和实际字节数不一致 | `wc -c` 数准：`hello from esp01s\r\n` = 19 |
+
+##### 3.8.5 验收（用户态，2026-12-17 已全部通过）
+
+- [x] `ls -l /dev/ttyS3` → `crw-rw---- 1 root dialout 4, 67`
+- [x] `status` → `okay`；dmesg → `fe670000.serial: ttyS3 at MMIO 0xfe670000 (irq = 75, base_baud = 1500000) is a 16550A`
+- [x] 短接 8↔10 回环收到 `loop-uart3`
+- [x] `AT` → `OK`；`AT+GMR` → AT version 1.7.4.0 / SDK version 3.0.5-dev
+- [x] `AT+CWMODE=1` + `AT+CWJAP="<2.4G SSID>","<密码>"` → `WIFI CONNECTED` / `WIFI GOT IP` / `OK`；`AT+CIFSR` → STAIP `192.168.1.15`
+- [x] `AT+CIPSTART="TCP","192.168.1.10",8080` → CONNECT；`AT+CIPSEND=19` 发 `hello from esp01s\r\n`，PC 收到 `RECV: hello from esp01s`
+- [x] 能解释：本板为什么选 `uart3-m1` 而不是 `uart3-m0`；为什么 ESP-01S 不能用板子 3.3V 排针供电；`hexdump` 为什么“慢”
+- [x] 知道 40pin UART3 是针 8（TX）/ 10（RX），GND 是 6 号针
+
+##### 3.8.6 内核段 serdev（尚未做）
+
 - 内核视角：TTY 子系统分层（`tty_driver` / `tty_port` / 线路规程）、`serdev` 总线如何把一路 UART 交给设备驱动（蓝牙、GPS 都是这么接的）
 - 写 serdev 驱动：`serdev_device_open()` / `serdev_device_set_baudrate()` / `serdev_device_write_buf()`，在 `receive_buf` 里解析 `+IPD`，把 AT 收发抽象成一个字符设备或 sysfs 节点
-- **接线坑（实测踩过）**：ESP-01S 必须 **独立 3.3V（≥300 mA，500 mA 更稳）+ 与板共地** 供电；`CH_PD`(EN) 也接这路 3.3V，**不要接板子 40pin 的 3.3V（针 1/17）**。把 VCC 接针 1、EN 接针 17 时，一接上 SSH 就断、eth0~eth3 全 `NO-CARRIER`，拔掉 ESP 电源重启才恢复（经过见纪实第十八章）。TX/RX 交叉接；上电头几百毫秒的 74880 波特率乱码属正常。
-
-验收：`AT+GMR` 拿到固件版本 → `AT+CWMODE=1` + `AT+CWJAP="热点","密码"` 连上 → `AT+CIPSTART="TCP",...` + `AT+CIPSEND` 发出一条数据。
+- **前置条件（未满足）**：`~/lubancat/kernel/.config` 里是 `# CONFIG_SERIAL_DEV_BUS is not set`（连带的 `CONFIG_SERIAL_DEV_CTRL_TTYPORT` 也没开）。4.19 的 `serial_core.c` 已经会调用 `tty_port_register_device_attr_serdev()`，所以要先开这两个配置项、重编内核并更新板上的内核/模块，才能在这个 4.19 上写 serdev；在那之前只能走用户态 `/dev/ttyS3`。
 
 **阶段验收**：四个可跑通的驱动（input 按键 / I2C-SSD1306 / 单总线 DHT / serdev-ESP01S）+ 一个统一用户态程序：**采集温湿度 → 刷 OLED → 经 ESP-01S 上报一行 JSON**。
 
@@ -7690,6 +7765,8 @@ ew_device 免重启实例化**跑通：probe ok、/dev/labssd(10,54)、dd 1024 �
 | 2026-12-16 | **阶段 3.3 打通（SPI 回环）**：启用 `rk356x-lubancat-spi3-m1-overlay` → `/dev/spidev3.0`、`spi_master/spi3`、`status=okay`；40pin 针 19(MOSI)↔21(MISO) 回环；`code/my_drivers/10_spi/spi_loop.c` 78 例（13 长度 × 6 图案）+ 6 档速度（0.5–24 MHz）+ 4 种模式全过（pass=88 fail=0）。要点：SPI 无 ACK 故没有“扫描”；回环 4 模式全过是因为自发自收自洽，真从设备必须按手册选模式；24 MHz 在杜邦线上也过，但回环比真实器件宽容 |
 
 | 2026-12-16 | **阶段 3.7 打通（DHT11）**：40pin 针 7 = GPIO3_B0（全局 104）；`lab_dht11.dtbo` + `labdht11.ko`（platform + gpiod + IIO）。实测 `probe ok`、`iio:device1` name=`lab-dht11`、`in_temp_input=19000`（19.000°C）、`in_humidityrelative_input=61000`（61.000%RH），`raw: 3d 00 13 00 50` 校验成立。踩坑：① 无 `CONFIG_DHT11`，只能自写；② `.driver_module` 在 4.19 的 `iio_info` 里不存在；③ 换算连错两次——先按 DHT22 的 16 位格式算出 51220/156160，后又在外面多乘 100 算出 1900000/6200000，最终 `buf[0]*1000 + buf[1]*100`；④ `rmmod` 没加 sudo 报 EPERM；⑤ `remove()` 没打日志时 dmesg 看不到 removed；⑥ `dev_info("raw")` 会把 dmesg 混进 `cat` 的 stdout |
+
+| 2026-12-17 | **阶段 3.8 用户态段打通（UART3_M1 + ESP-01S）**：uEnv 追加 `rk356x-lubancat-uart3-m1-overlay.dtbo` → `/dev/ttyS3`（4,67）、`status=okay`、dmesg `ttyS3 at MMIO 0xfe670000 (irq=75, base_baud=1500000) is a 16550A`；8↔10 回环收到 `loop-uart3`。ESP-01S 改用独立 3.3V + 共地：AT 1.7.4.0 / SDK 3.0.5-dev；STAIP 192.168.1.15、STAMAC 8c:aa:b5:cf:30:08；PC 192.168.1.10:8080 收到 `RECV: hello from esp01s`（client: 192.168.1.15:14846）。踩坑：① 板载 3.3V 给 ESP 供电 → SSH 断、全 NO-CARRIER，改独立 3.3V 恢复（纪实第十八章）；② `hexdump -C` 不足 16 字节不输出，误以为 AT 慢，改 `cat -v`；③ `uart3-m0` 与 I2C3 冲突，必须 m1；④ `CONFIG_SERIAL_DEV_BUS` 未编入内核，serdev 段未做 |
 
 ### 11.5 下次继续的三个入口
 
