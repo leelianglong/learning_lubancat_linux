@@ -7247,6 +7247,41 @@ printf 'AT+CIPCLOSE\r\n' | sudo tee /dev/ttyS3 > /dev/null
 - 写 serdev 驱动：`serdev_device_open()` / `serdev_device_set_baudrate()` / `serdev_device_write_buf()`，在 `receive_buf` 里解析 `+IPD`，把 AT 收发抽象成一个字符设备或 sysfs 节点
 - **前置条件（未满足）**：`~/lubancat/kernel/.config` 里是 `# CONFIG_SERIAL_DEV_BUS is not set`（连带的 `CONFIG_SERIAL_DEV_CTRL_TTYPORT` 也没开）。4.19 的 `serial_core.c` 已经会调用 `tty_port_register_device_attr_serdev()`，所以要先开这两个配置项、重编内核并更新板上的内核/模块，才能在这个 4.19 上写 serdev；在那之前只能走用户态 `/dev/ttyS3`。
 
+**第 0 步：板子启动文件探明（2026-12-17 实测）**
+
+```console
+$ uname -a
+Linux lubancat 4.19.232 #23 SMP Mon Apr 27 06:05:07 UTC 2026 aarch64 GNU/Linux
+$ ls -lh /boot
+-rwxrwxr-x 1 root root  25M Apr 28  2026 Image-4.19.232
+-rw-rw-r-- 1 root root 5.5M Apr 18  2026 System.map-4.19.232
+-rw-rw-r-- 1 root root 3.8K Apr 18  2026 boot.cmd
+-rw-rw-r-- 1 root root 3.9K Apr 18  2026 boot.scr
+-rw-rw-r-- 1 root root 167K Apr 18  2026 config-4.19.232
+...
+lrwxrwxrwx 1 root root   19 Feb 14  2019 initrd -> initrd.img-4.19.232
+-rw-r--r-- 1 root root 6.2M Feb 14  2019 initrd.img-4.19.232
+lrwxrwxrwx 1 root root   29 Feb 14  2019 rk-kernel.dtb -> dtb/rk3568-lubancat-2n-v3.dtb
+$ df -h /boot
+/dev/mmcblk0p2  124M   43M   76M  37% /boot
+$ ls -ld /lib/modules/*
+drwxr-xr-x 3 root root 4096 Apr 18  2026 /lib/modules/4.19.232
+$ zcat /proc/config.gz | grep -E 'SERIAL_DEV_BUS|LOCALVERSION'
+CONFIG_LOCALVERSION=""
+CONFIG_LOCALVERSION_AUTO=y
+# CONFIG_SERIAL_DEV_BUS is not set
+$ ls /sys/bus/serial
+ls: cannot access '/sys/bus/serial': No such file or directory
+```
+
+关键结论：
+
+- 板子**没有**无后缀的 `/boot/Image`，只有 `Image-4.19.232` → 改 uEnv 的 `uname_r=<新release>` 后，boot.cmd 会去找 `/Image-<新release>`；`/boot/Image` 不存在，不会遮挡。
+- **但 `/boot/initrd` 这个无后缀软链存在**（→ `initrd.img-4.19.232`）：boot.cmd 先找 `/initrd`，所以只改 `uname_r` 仍会加载**旧** initrd。换内核必须同时处理 initrd：为新 release 生成 `initrd.img-4.19.232-labserdev` 并把 `/boot/initrd` 软链指过去（`update-initramfs -c -k ...`）；若工具不可用，退路是先把 `/boot/initrd` 软链改名/移走，让 boot.cmd 走“无 initrd”分支（MMC 和 ext4 是内建：`CONFIG_MMC_SDHCI_OF_DWCMSHC=y`、`CONFIG_EXT4_FS=y`）。
+- `/boot` 剩 76M：新 Image 25M + 新 initrd 6M 能放下；旧 Image 要留作回滚，不能删。
+- `/sys/bus/serial` 不存在，`/proc/config.gz` 也证实 `# CONFIG_SERIAL_DEV_BUS is not set` → 必须重编内核，不是 insmod 一个模块能解决。
+- `LOCALVERSION_AUTO=y`：编新内核前设 `CONFIG_LOCALVERSION="-labserdev"` 并关 AUTO，让 release 稳定为 `4.19.232-labserdev`。
+
 **阶段验收**：四个可跑通的驱动（input 按键 / I2C-SSD1306 / 单总线 DHT / serdev-ESP01S）+ 一个统一用户态程序：**采集温湿度 → 刷 OLED → 经 ESP-01S 上报一行 JSON**。
 
 ---
