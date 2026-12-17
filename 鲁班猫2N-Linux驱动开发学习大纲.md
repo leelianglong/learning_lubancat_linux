@@ -7056,7 +7056,7 @@ $ dmesg | tail -5
 3.8 的 UART/ESP-01S 又回到“有子系统”——TTY + serdev；而这一节的价值在于：**没有任何框架兜底时，你靠的是什么**——时间戳、临界区、协议状态机、校验和。这四样在后面写任何“非标准协议”时都用得上。
 #### 3.8 UART 与 ESP-01S（1 周）
 
-分两段：先用户态打通，再进内核。**2026-12-17：UART3_M1 启用与回环已实测通过；第一次接 ESP-01S 时用板载 3.3V 给它供电，把板子拖掉网（见纪实第十八章），改用独立 3.3V 后继续。AT 握手、ATE0、AT+GMR 已通（AT 1.7.4.0，见 3.8.2），联网段进行中。**
+分两段：先用户态打通，再进内核。**2026-12-17：UART3_M1 启用与回环已实测通过；第一次接 ESP-01S 时用板载 3.3V 给它供电，把板子拖掉网（见纪实第十八章），改用独立 3.3V 后继续。AT 握手、ATE0、AT+GMR 已通（AT 1.7.4.0，见 3.8.2）；WiFi 已连上并拿到 STAIP 192.168.1.15，TCP 发送段进行中。**
 
 ##### 3.8.0 先把引脚方案定对：选 `uart3-m1`，不是 `uart3-m0`
 
@@ -7145,6 +7145,26 @@ OK^M
 - 第一行 `^M` + `OK^M` 是 `ATE0` 的返回，之后回显已关（看不到 `AT+GMR` 命令本身）；
 - 固件：**AT version 1.7.4.0 / SDK version 3.0.5-dev**；这个版本的 `AT+GMR` 只打印 AT/SDK/compile time 三行，没有 `Bin version` 行；
 - `cat -v` 把 `\r` 显示成 `^M`，所以 `OK^M` 不是乱码，是正常的 CR。
+
+**WiFi 联网实测（2026-12-17）**：
+
+```text
+AT+CWJAP="<2.4G SSID>","<密码>"
+WIFI CONNECTED
+WIFI GOT IP
+
+OK
+
+AT+CIFSR
++CIFSR:STAIP,"192.168.1.15"
++CIFSR:STAMAC,"8c:aa:b5:cf:30:08"
+
+OK
+```
+
+- 上面是 `cat -v` 的原文去掉 `^M` 后的样子（SSID/密码不记入文档）；
+- ESP8266 走 `AT+CWMODE=1`（Station），连的是 **2.4GHz** 热点；`AT+CWJAP` 可能要十几秒，必须等到 `WIFI GOT IP` 才算真正拿到地址；
+- 实测 ESP-01S 的 STAIP = **192.168.1.15**，STAMAC = **8c:aa:b5:cf:30:08**，和板子/PC 同一个 `192.168.1.0/24` 局域网。
 
 - 内核视角：TTY 子系统分层（`tty_driver` / `tty_port` / 线路规程）、`serdev` 总线如何把一路 UART 交给设备驱动（蓝牙、GPS 都是这么接的）
 - 写 serdev 驱动：`serdev_device_open()` / `serdev_device_set_baudrate()` / `serdev_device_write_buf()`，在 `receive_buf` 里解析 `+IPD`，把 AT 收发抽象成一个字符设备或 sysfs 节点
