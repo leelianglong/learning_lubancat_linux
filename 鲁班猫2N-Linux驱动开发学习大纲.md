@@ -7282,6 +7282,8 @@ ls: cannot access '/sys/bus/serial': No such file or directory
 - `/sys/bus/serial` 不存在，`/proc/config.gz` 也证实 `# CONFIG_SERIAL_DEV_BUS is not set` → 必须重编内核，不是 insmod 一个模块能解决。
 - `LOCALVERSION_AUTO=y`：编新内核前设 `CONFIG_LOCALVERSION="-labserdev"` 并关 AUTO，让 release 稳定为 `4.19.232-labserdev`。
 
+**踩过（2026-12-17）**：`make olddefconfig` 之后直接 `make kernelrelease` 仍输出 `4.19.232`。原因不是配置没生效——`.config` 里已经是 `CONFIG_LOCALVERSION="-labserdev"`、`SERIAL_DEV_BUS=y`、`TTYPORT=y`；但 `include/config/auto.conf` 还是 12-05 的旧文件（里面 `CONFIG_LOCALVERSION=""`），而 `scripts/setlocalversion` source 的是 `auto.conf`，不是 `.config`。解决：先 `make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- prepare` 强制 syncconfig，再 `make kernelrelease`（应为 `4.19.232-labserdev`）；或者直接开始 `make ... Image modules`，构建开头会自动同步。
+
 **阶段验收**：四个可跑通的驱动（input 按键 / I2C-SSD1306 / 单总线 DHT / serdev-ESP01S）+ 一个统一用户态程序：**采集温湿度 → 刷 OLED → 经 ESP-01S 上报一行 JSON**。
 
 ---
