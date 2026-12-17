@@ -7056,9 +7056,25 @@ $ dmesg | tail -5
 3.8 的 UART/ESP-01S 又回到“有子系统”——TTY + serdev；而这一节的价值在于：**没有任何框架兜底时，你靠的是什么**——时间戳、临界区、协议状态机、校验和。这四样在后面写任何“非标准协议”时都用得上。
 #### 3.8 UART 与 ESP-01S（1 周）
 
-分两段：先用户态打通，再进内核。
+分两段：先用户态打通，再进内核。**2026-12-17 只核对了方案，还没上板；实测数据回来后在本节补“实测”小节。**
 
-- 用户态打通：开 40pin UART overlay（`rk356x-lubancat-uart3-m0` 之类）→ 得到 `/dev/ttyS3`
+##### 3.8.0 先把引脚方案定对：选 `uart3-m1`，不是 `uart3-m0`
+
+40pin 的串口在物理引脚 8/10，是 **UART3_M1**：
+
+| 板端角色 | 40pin | SoC 引脚 | GPIO 号 | pinctrl 组 |
+|---|---|---|---|---|
+| UART3_TX | 8 | GPIO3_B7 | 111 | `uart3m1_xfer` |
+| UART3_RX | 10 | GPIO3_C0 | 112 | `uart3m1_xfer` |
+| GND | 6（9/14/20/25/30/34/39 也是 GND） | — | — | — |
+
+**别选 `rk356x-lubancat-uart3-m0-overlay.dtbo`**：`uart3m0_xfer` 用的是 GPIO1_A0/A1（针 3/5），正是 3.2 已经给了 SSD1306 的 I2C3_M0（`lab_i2c3.dtbo`），针 3/5 会打架。`rk356x-lubancat-uart3-m1-overlay.dtbo` 把 `&uart3` 的 `pinctrl-0` 换成 `uart3m1_xfer` 并置 `status = "okay"`。
+
+- `&uart3` = `serial@fe670000`（`rockchip,rk3568-uart` + `snps,dw-apb-uart`，中断 GIC_SPI 119，时钟 `SCLK_UART3` / `PCLK_UART3`）；`aliases` 里 `serial3 = &uart3` → `/dev/ttyS3`。调试串口是另一个口（`ttyFIQ0`/uart2），不影响。
+- 目前 40pin 占用：3/5=I2C3、7=DHT11、19–26=SPI3、36=按键，都不碰 8/10。
+- **内核配置事实**：`~/lubancat/kernel/.config` 是 `# CONFIG_SERIAL_DEV_BUS is not set`。所以“写 serdev 驱动”那一步之前，必须先改配置重编内核并更新板上的内核/模块（或另选纯 tty 路线）；这不挡用户态 AT 实验。
+
+- 用户态打通：开 `rk356x-lubancat-uart3-m1-overlay.dtbo` → 得到 `/dev/ttyS3`
   ```bash
   sudo stty -F /dev/ttyS3 115200 raw -echo
   printf 'AT\r\n' | sudo tee /dev/ttyS3 &
