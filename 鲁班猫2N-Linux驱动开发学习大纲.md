@@ -7056,7 +7056,7 @@ $ dmesg | tail -5
 3.8 的 UART/ESP-01S 又回到“有子系统”——TTY + serdev；而这一节的价值在于：**没有任何框架兜底时，你靠的是什么**——时间戳、临界区、协议状态机、校验和。这四样在后面写任何“非标准协议”时都用得上。
 #### 3.8 UART 与 ESP-01S（1 周）
 
-分两段：先用户态打通，再进内核。**2026-12-17：UART3_M1 启用与回环已实测通过；第一次接 ESP-01S 时用板载 3.3V 给它供电，把板子拖掉网（见纪实第十八章），改用独立 3.3V 后继续。AT/联网段进行中。**
+分两段：先用户态打通，再进内核。**2026-12-17：UART3_M1 启用与回环已实测通过；第一次接 ESP-01S 时用板载 3.3V 给它供电，把板子拖掉网（见纪实第十八章），改用独立 3.3V 后继续。AT 握手已通（见 3.8.2），联网段进行中。**
 
 ##### 3.8.0 先把引脚方案定对：选 `uart3-m1`，不是 `uart3-m0`
 
@@ -7112,6 +7112,23 @@ printf 'loop-uart3\r\n' | sudo tee /dev/ttyS3 > /dev/null
 ```
 
 终端 A 收到 `loop-uart3` 原样回显（实测确认收到），`timeout` 20 秒后退出是正常的。期望字节：`6c 6f 6f 70 2d 75 61 72 74 33 0d 0a`。回环通过说明 **overlay/pinctrl/UART 驱动/tty/termios** 这条链全对。
+
+##### 3.8.2 接 ESP-01S 与 AT 握手（2026-12-17，进行中）
+
+ESP-01S 改用**独立 3.3V**供电：VCC 和 EN/CH_PD 都接独立 3.3V，GND 与板子 40pin 针 6 共地；ESP TX → 针 10，ESP RX → 针 8。板子 40pin 的 3.3V（针 1/17）不再给 ESP 用。之前用板载 3.3V 供电的掉网经过见纪实第十八章。
+
+AT 握手实测（ESP 默认回显打开）：
+
+```console
+$ sudo timeout 60 cat /dev/ttyS3 | hexdump -C
+00000000  41 54 0d 0a 0d 0a 4f 4b  0d 0a                    |AT....OK..|
+0000000a
+```
+
+`41 54 0d 0a` 是 ESP 回显的 `AT\r\n`，后面 `0d 0a 4f 4b 0d 0a` 是它回的 `\r\nOK\r\n`。
+
+> **不是 ESP 回得慢**：`hexdump -C`（`xxd`、`od` 也一样）要凑够 16 字节或等到 EOF 才输出。AT 的回应只有 10 字节，所以会一直压着，直到 `timeout 60` 把 cat 结束（整整 60 秒）才一下子显示出来。想看实时回应用
+> `sudo timeout 60 cat -v /dev/ttyS3`（`\r` 会显示成 `^M`，数据一到就打印）；大段数据、留档再用 `hexdump -C`。
 
 - 内核视角：TTY 子系统分层（`tty_driver` / `tty_port` / 线路规程）、`serdev` 总线如何把一路 UART 交给设备驱动（蓝牙、GPS 都是这么接的）
 - 写 serdev 驱动：`serdev_device_open()` / `serdev_device_set_baudrate()` / `serdev_device_write_buf()`，在 `receive_buf` 里解析 `+IPD`，把 AT 收发抽象成一个字符设备或 sysfs 节点
