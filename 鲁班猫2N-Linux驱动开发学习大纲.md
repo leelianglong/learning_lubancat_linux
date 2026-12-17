@@ -7056,7 +7056,7 @@ $ dmesg | tail -5
 3.8 的 UART/ESP-01S 又回到“有子系统”——TTY + serdev；而这一节的价值在于：**没有任何框架兜底时，你靠的是什么**——时间戳、临界区、协议状态机、校验和。这四样在后面写任何“非标准协议”时都用得上。
 #### 3.8 UART 与 ESP-01S（1 周）
 
-分两段：先用户态打通，再进内核。**2026-12-17 只核对了方案，还没上板；实测数据回来后在本节补“实测”小节。**
+分两段：先用户态打通，再进内核。**2026-12-17：UART3_M1 启用与回环已实测通过；第一次接 ESP-01S 时用板载 3.3V 给它供电，把板子拖掉网（见纪实第十八章），改用独立 3.3V 后继续。AT/联网段进行中。**
 
 ##### 3.8.0 先把引脚方案定对：选 `uart3-m1`，不是 `uart3-m0`
 
@@ -7074,15 +7074,48 @@ $ dmesg | tail -5
 - 目前 40pin 占用：3/5=I2C3、7=DHT11、19–26=SPI3、36=按键，都不碰 8/10。
 - **内核配置事实**：`~/lubancat/kernel/.config` 是 `# CONFIG_SERIAL_DEV_BUS is not set`。所以“写 serdev 驱动”那一步之前，必须先改配置重编内核并更新板上的内核/模块（或另选纯 tty 路线）；这不挡用户态 AT 实验。
 
-- 用户态打通：开 `rk356x-lubancat-uart3-m1-overlay.dtbo` → 得到 `/dev/ttyS3`
-  ```bash
-  sudo stty -F /dev/ttyS3 115200 raw -echo
-  printf 'AT\r\n' | sudo tee /dev/ttyS3 &
-  sudo cat /dev/ttyS3        # 应看到 OK
-  ```
+##### 3.8.1 实测：启用 UART3_M1 → `/dev/ttyS3` → 回环（2026-12-17）
+
+启用（加完要重启一次；板子 uEnv 原本 31–36 行的 uart overlay 全是 `#` 注释）：
+
+```bash
+sudo cp -a /boot/uEnv/uEnvLubanCat2N-V3.txt /boot/uEnv/uEnvLubanCat2N-V3.txt.bak-uart
+echo 'dtoverlay=/dtb/overlay/rk356x-lubancat-uart3-m1-overlay.dtbo' | sudo tee -a /boot/uEnv/uEnvLubanCat2N-V3.txt
+grep -v '^#' /boot/uEnv/uEnvLubanCat2N-V3.txt | grep -i uart   # 只应出现刚加的那一行
+sync
+sudo reboot
+```
+
+重启后的实测输出：
+
+```console
+$ ls -l /dev/ttyS3
+crw-rw---- 1 root dialout 4, 67 Dec 17 20:57 /dev/ttyS3
+$ cat /proc/device-tree/serial@fe670000/status; echo
+okay
+$ readlink -f /sys/class/tty/ttyS3/device
+/sys/devices/platform/fe670000.serial
+$ dmesg | grep -iE 'ttyS3|fe670000' | tail -5
+[    0.408086] fe670000.serial: ttyS3 at MMIO 0xfe670000 (irq = 75, base_baud = 1500000) is a 16550A
+```
+
+回环（短接 40pin 针 8 ↔ 针 10，先不接 ESP）：
+
+```bash
+sudo stty -F /dev/ttyS3 115200 cs8 -cstopb -parenb -crtscts raw -echo
+sudo stty -F /dev/ttyS3 | head -1        # speed 115200 baud
+
+# 终端 A（读）
+sudo timeout 20 cat /dev/ttyS3 | hexdump -C
+# 终端 B（写）
+printf 'loop-uart3\r\n' | sudo tee /dev/ttyS3 > /dev/null
+```
+
+终端 A 收到 `loop-uart3` 原样回显（实测确认收到），`timeout` 20 秒后退出是正常的。期望字节：`6c 6f 6f 70 2d 75 61 72 74 33 0d 0a`。回环通过说明 **overlay/pinctrl/UART 驱动/tty/termios** 这条链全对。
+
 - 内核视角：TTY 子系统分层（`tty_driver` / `tty_port` / 线路规程）、`serdev` 总线如何把一路 UART 交给设备驱动（蓝牙、GPS 都是这么接的）
 - 写 serdev 驱动：`serdev_device_open()` / `serdev_device_set_baudrate()` / `serdev_device_write_buf()`，在 `receive_buf` 里解析 `+IPD`，把 AT 收发抽象成一个字符设备或 sysfs 节点
-- **接线坑（必看）**：ESP-01S 必须**独立 3.3V/≥300mA** 供电，`CH_PD`(EN) 接 3.3V，否则表现为"无限重启、AT 永远没回应"；TX/RX 交叉接；上电瞬间 74880 波特率乱码属正常
+- **接线坑（实测踩过）**：ESP-01S 必须 **独立 3.3V（≥300 mA，500 mA 更稳）+ 与板共地** 供电；`CH_PD`(EN) 也接这路 3.3V，**不要接板子 40pin 的 3.3V（针 1/17）**。把 VCC 接针 1、EN 接针 17 时，一接上 SSH 就断、eth0~eth3 全 `NO-CARRIER`，拔掉 ESP 电源重启才恢复（经过见纪实第十八章）。TX/RX 交叉接；上电头几百毫秒的 74880 波特率乱码属正常。
 
 验收：`AT+GMR` 拿到固件版本 → `AT+CWMODE=1` + `AT+CWJAP="热点","密码"` 连上 → `AT+CIPSTART="TCP",...` + `AT+CIPSEND` 发出一条数据。
 
