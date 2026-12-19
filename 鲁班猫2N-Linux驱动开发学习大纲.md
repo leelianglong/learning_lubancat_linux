@@ -59,7 +59,7 @@
 |---|---|---|---|
 | DHT11 / DHT22 湿度传感器 | **单总线私有协议**（不是 I2C，也不是 SPI） | 3.3V；数据线要 4.7k–10k 上拉到 3.3V；DHT11 间隔 ≥1s、DHT22 ≥2s；时序是 μs 级 | 阶段 3.7 时序协议驱动 |
 | SSD1306 OLED（0.96"） | **I2C**（4pin：VCC/GND/SCL/SDA）；若是 7pin 则为 SPI | 3.3V；地址 `0x3C`（少数是 `0x3D`）；只写不读 | 阶段 3.2 I2C 子系统 |
-| ESP-01S（ESP8266，AT 固件） | **UART 3.3V TTL** | **必须独立 3.3V/≥300mA 供电**（板子 3.3V 排针常常带不动）；`CH_PD` 拉高；默认 115200 8N1，上电头几百毫秒吐 74880 波特率乱码属正常 | 阶段 3.8 UART，阶段 4 serdev |
+| ESP-01S（ESP8266，AT 固件） | **UART 3.3V TTL** | **必须独立 3.3V/≥300mA 供电**（板子 3.3V 排针常常带不动）；`CH_PD` 拉高；默认 115200 8N1，上电头几百毫秒吐 74880 波特率乱码属正常 | 阶段 3.8 UART + serdev |
 
 这三件正好覆盖三条完全不同的外设通路：**I2C（有子系统可套）→ 单总线（无子系统，纯时序）→ UART（有 TTY/serdev 框架）**，比原计划的"I2C 温湿度"教学价值更高。原计划里的 PWM 蜂鸣器用板载 LED 与 `/sys/class/pwm` 替代即可。
 
@@ -7056,7 +7056,7 @@ $ dmesg | tail -5
 3.8 的 UART/ESP-01S 又回到“有子系统”——TTY + serdev；而这一节的价值在于：**没有任何框架兜底时，你靠的是什么**——时间戳、临界区、协议状态机、校验和。这四样在后面写任何“非标准协议”时都用得上。
 #### 3.8 UART 与 ESP-01S（1 周）
 
-分两段：先用户态打通，再进内核。**2026-12-17：UART3_M1 启用与回环已实测通过；第一次接 ESP-01S 时用板载 3.3V 给它供电，把板子拖掉网（见纪实第十八章），改用独立 3.3V 后继续。AT 握手、ATE0、AT+GMR 已通（AT 1.7.4.0，见 3.8.2）；WiFi 已连（STAIP 192.168.1.15），TCP 发送也通过（PC 收到 `RECV: hello from esp01s`）。用户态段全部通过；内核 serdev 段见 3.8.6，未做。**
+分两段：先用户态打通，再进内核。**2026-12-17：UART3_M1 启用与回环已实测通过；第一次接 ESP-01S 时用板载 3.3V 给它供电，把板子拖掉网（见纪实第十八章），改用独立 3.3V 后继续。AT 握手、ATE0、AT+GMR 已通（AT 1.7.4.0，见 3.8.2）；WiFi 已连（STAIP 192.168.1.15），TCP 发送也通过（PC 收到 `RECV: hello from esp01s`）。用户态段 2026-12-17 全部通过；内核 serdev 段 2026-12-19 全部通过（见 3.8.6–3.8.10）。**
 
 ##### 3.8.0 先把引脚方案定对：选 `uart3-m1`，不是 `uart3-m0`
 
@@ -7241,48 +7241,473 @@ printf 'AT+CIPCLOSE\r\n' | sudo tee /dev/ttyS3 > /dev/null
 - [x] 能解释：本板为什么选 `uart3-m1` 而不是 `uart3-m0`；为什么 ESP-01S 不能用板子 3.3V 排针供电；`hexdump` 为什么“慢”
 - [x] 知道 40pin UART3 是针 8（TX）/ 10（RX），GND 是 6 号针
 
-##### 3.8.6 内核段 serdev（尚未做）
+##### 3.8.6 内核段 serdev：从 tty 到 serdev（2026-12-19 实测完成）
 
-- 内核视角：TTY 子系统分层（`tty_driver` / `tty_port` / 线路规程）、`serdev` 总线如何把一路 UART 交给设备驱动（蓝牙、GPS 都是这么接的）
-- 写 serdev 驱动：`serdev_device_open()` / `serdev_device_set_baudrate()` / `serdev_device_write_buf()`，在 `receive_buf` 里解析 `+IPD`，把 AT 收发抽象成一个字符设备或 sysfs 节点
-- **前置条件（未满足）**：`~/lubancat/kernel/.config` 里是 `# CONFIG_SERIAL_DEV_BUS is not set`（连带的 `CONFIG_SERIAL_DEV_CTRL_TTYPORT` 也没开）。4.19 的 `serial_core.c` 已经会调用 `tty_port_register_device_attr_serdev()`，所以要先开这两个配置项、重编内核并更新板上的内核/模块，才能在这个 4.19 上写 serdev；在那之前只能走用户态 `/dev/ttyS3`。
+**内核视角**：TTY 子系统分层（`tty_driver` / `tty_port` / 线路规程）、`serdev` 总线如何把一路 UART 交给设备驱动（蓝牙、GPS 都是这么接的）。用户态走的是 tty；serdev 这条路的底层 **还是同一个 8250 控制器驱动**，只是换了一种上层用法。
 
-**第 0 步：板子启动文件探明（2026-12-17 实测）**
+- 8250 控制器驱动（`8250_dw`）：管寄存器、中断、FIFO、波特率——本板本来就有，不写。
+- tty 路（3.8.1–3.8.5）：`/dev/ttyS3`，用户态 `stty`/`read`/`write` 自己解析 AT。
+- serdev 路（本节）：`&uart3` 下挂一个带 `compatible` 的子节点，内核里的 serdev 客户端驱动 `labesp` 绑上去。它用 `serdev_device_open()` / `set_baudrate()` / `write()` 和 `receive_buf` 回调直接收发；**绑定时 8250 改注册 serdev 设备，`/dev/ttyS3` 不再出现**。
 
-```console
-$ uname -a
-Linux lubancat 4.19.232 #23 SMP Mon Apr 27 06:05:07 UTC 2026 aarch64 GNU/Linux
-$ ls -lh /boot
--rwxrwxr-x 1 root root  25M Apr 28  2026 Image-4.19.232
--rw-rw-r-- 1 root root 5.5M Apr 18  2026 System.map-4.19.232
--rw-rw-r-- 1 root root 3.8K Apr 18  2026 boot.cmd
--rw-rw-r-- 1 root root 3.9K Apr 18  2026 boot.scr
--rw-rw-r-- 1 root root 167K Apr 18  2026 config-4.19.232
-...
-lrwxrwxrwx 1 root root   19 Feb 14  2019 initrd -> initrd.img-4.19.232
--rw-r--r-- 1 root root 6.2M Feb 14  2019 initrd.img-4.19.232
-lrwxrwxrwx 1 root root   29 Feb 14  2019 rk-kernel.dtb -> dtb/rk3568-lubancat-2n-v3.dtb
-$ df -h /boot
-/dev/mmcblk0p2  124M   43M   76M  37% /boot
-$ ls -ld /lib/modules/*
-drwxr-xr-x 3 root root 4096 Apr 18  2026 /lib/modules/4.19.232
-$ zcat /proc/config.gz | grep -E 'SERIAL_DEV_BUS|LOCALVERSION'
-CONFIG_LOCALVERSION=""
-CONFIG_LOCALVERSION_AUTO=y
-# CONFIG_SERIAL_DEV_BUS is not set
-$ ls /sys/bus/serial
-ls: cannot access '/sys/bus/serial': No such file or directory
+**前置条件（2026-12-17 确认）**：`.config` 里 `# CONFIG_SERIAL_DEV_BUS is not set`，`/sys/bus/serial` 也不存在。4.19 的 `serial_core.c` 已经会调用 `tty_port_register_device_attr_serdev()`，只差把 `CONFIG_SERIAL_DEV_BUS=y` + `CONFIG_SERIAL_DEV_CTRL_TTYPORT=y` 编进去（必须 `=y`：Kconfig 里 TTYPORT 依赖 `SERIAL_DEV_BUS != m`）——这需要重编内核，不是 insmod 一个模块能解决的。
+
+##### 3.8.7 编新内核并替换（2026-12-19 实测）
+
+**WSL：改配置、编新版本**
+
+```bash
+cd ~/lubancat/kernel
+cp .config .config.pre-serdev
+./scripts/config --enable SERIAL_DEV_BUS
+./scripts/config --enable SERIAL_DEV_CTRL_TTYPORT
+./scripts/config --set-str LOCALVERSION "-labserdev"
+./scripts/config --disable LOCALVERSION_AUTO
+make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- prepare        # ← 关键：刷新 auto.conf
+grep -E 'SERIAL_DEV_BUS|SERIAL_DEV_CTRL_TTYPORT|^CONFIG_LOCALVERSION' .config
+make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- kernelrelease  # → 4.19.232-labserdev
+make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j4 Image modules
 ```
 
-关键结论：
+成功产物（实测）：`arch/arm64/boot/Image` 25M、`Module.symvers` 699K、`vmlinux` 374M；新内核 banner：`Linux version 4.19.232-labserdev (lilianglong@LAPTOP-V7S5NF0M) (gcc version 9.4.0 (Ubuntu 9.4.0-1ubuntu1~20.04.2), GNU ld (GNU Binutils for Ubuntu) 2.34) #25 SMP Sat Dec 19 07:27:15 CST 2026`。
 
-- 板子**没有**无后缀的 `/boot/Image`，只有 `Image-4.19.232` → 改 uEnv 的 `uname_r=<新release>` 后，boot.cmd 会去找 `/Image-<新release>`；`/boot/Image` 不存在，不会遮挡。
-- **但 `/boot/initrd` 这个无后缀软链存在**（→ `initrd.img-4.19.232`）：boot.cmd 先找 `/initrd`，所以只改 `uname_r` 仍会加载**旧** initrd。换内核必须同时处理 initrd：为新 release 生成 `initrd.img-4.19.232-labserdev` 并把 `/boot/initrd` 软链指过去（`update-initramfs -c -k ...`）；若工具不可用，退路是先把 `/boot/initrd` 软链改名/移走，让 boot.cmd 走“无 initrd”分支（MMC 和 ext4 是内建：`CONFIG_MMC_SDHCI_OF_DWCMSHC=y`、`CONFIG_EXT4_FS=y`）。
-- `/boot` 剩 76M：新 Image 25M + 新 initrd 6M 能放下；旧 Image 要留作回滚，不能删。
-- `/sys/bus/serial` 不存在，`/proc/config.gz` 也证实 `# CONFIG_SERIAL_DEV_BUS is not set` → 必须重编内核，不是 insmod 一个模块能解决。
-- `LOCALVERSION_AUTO=y`：编新内核前设 `CONFIG_LOCALVERSION="-labserdev"` 并关 AUTO，让 release 稳定为 `4.19.232-labserdev`。
+**踩过的两个坑**
 
-**踩过（2026-12-17）**：`make olddefconfig` 之后直接 `make kernelrelease` 仍输出 `4.19.232`。原因不是配置没生效——`.config` 里已经是 `CONFIG_LOCALVERSION="-labserdev"`、`SERIAL_DEV_BUS=y`、`TTYPORT=y`；但 `include/config/auto.conf` 还是 12-05 的旧文件（里面 `CONFIG_LOCALVERSION=""`），而 `scripts/setlocalversion` source 的是 `auto.conf`，不是 `.config`。解决：先 `make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- prepare` 强制 syncconfig，再 `make kernelrelease`（应为 `4.19.232-labserdev`）；或者直接开始 `make ... Image modules`，构建开头会自动同步。
+1. `make olddefconfig` 后直接 `make kernelrelease` 仍输出 `4.19.232`：`scripts/setlocalversion` 读的是 `include/config/auto.conf`，这个文件还是 12-05 的旧值（`CONFIG_LOCALVERSION=""`）。先 `make ... prepare`（或直接开始 `make Image modules`，构建开头会自动 syncconfig）就会变成 `4.19.232-labserdev`。
+2. **`/boot/initrd` 这个无后缀软链优先级比 `initrd-${uname_r}` 高**：实测板上 `ls -lh /boot` 只有 `Image-4.19.232`（没有无后缀 `Image`）——所以改 `uname_r` 能选到 `Image-<新>`；但 `/boot/initrd -> initrd.img-4.19.232` 存在，boot.cmd 先试 `/initrd`，**只改 uname_r 仍会加载旧的 4.19.232 initrd**。改成带版本名的 initrd：`/boot/initrd-4.19.232 -> initrd.img-4.19.232`、`/boot/initrd-4.19.232-labserdev -> initrd.img-4.19.232-labserdev`，再删掉 `/boot/initrd`，这样 `uname_r` 一次切两个文件，回滚也只改一行。
+
+**板端：备份 → 装 Image/模块 → 新 initrd → 切 uname_r**（实测顺序）
+
+先备份（放 `/root/kernel-backup-4.19.232`；`/root` 是 700，`ls` 要 `sudo`）：
+
+```bash
+sudo mkdir -p /root/kernel-backup-4.19.232
+sudo cp -a /boot/Image-4.19.232 /boot/initrd.img-4.19.232 /boot/boot.cmd /boot/boot.scr /boot/rk-kernel.dtb /boot/initrd /boot/uEnv /root/kernel-backup-4.19.232/
+sudo cp -a /boot/dtb/overlay /root/kernel-backup-4.19.232/overlay
+sudo tar -C /lib/modules -czf /root/kernel-backup-4.19.232/modules-4.19.232.tar.gz 4.19.232
+```
+
+WSL 里 `modules_install` 到暂存目录并打包（不能直接装到 WSL 的 /lib/modules）：
+
+```bash
+cd ~/lubancat/kernel
+rm -rf /tmp/modstage && mkdir -p /tmp/modstage
+make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- INSTALL_MOD_PATH=/tmp/modstage modules_install
+du -sh /tmp/modstage/lib/modules/4.19.232-labserdev    # 221M
+tar -C /tmp/modstage/lib/modules -czf /tmp/modules-4.19.232-labserdev.tar.gz 4.19.232-labserdev
+scp arch/arm64/boot/Image cat@<板子IP>:/tmp/Image-4.19.232-labserdev
+scp /tmp/modules-4.19.232-labserdev.tar.gz cat@<板子IP>:/tmp/
+```
+
+板端：
+
+```bash
+sudo cp /tmp/Image-4.19.232-labserdev /boot/Image-4.19.232-labserdev
+sudo tar -xzf /tmp/modules-4.19.232-labserdev.tar.gz -C /lib/modules/
+sudo depmod -a 4.19.232-labserdev
+
+sudo update-initramfs -c -k 4.19.232-labserdev
+# W: Couldn't identify type of root file system for fsck hook  ← 警告，不是失败
+# 它还会自动把 /boot/initrd 重新指向新的 initrd.img-...，所以必须接着改回带版本名的方案：
+sudo ln -sfn initrd.img-4.19.232-labserdev /boot/initrd-4.19.232-labserdev
+sudo ln -sfn initrd.img-4.19.232 /boot/initrd-4.19.232
+sudo rm /boot/initrd
+
+sudo sed -i 's/^uname_r=.*/uname_r=4.19.232-labserdev/' /boot/uEnv/uEnvLubanCat2N-V3.txt
+grep -n '^uname_r=' /boot/uEnv/uEnvLubanCat2N-V3.txt
+sync
+sudo reboot
+```
+
+实测 `/boot` 结果：
+
+```text
+-rwxrwxr-x ... 25M Apr 28  2026 Image-4.19.232
+-rwxr-xr-x ... 25M Dec 19 07:53 Image-4.19.232-labserdev
+-rw-r--r-- ... 6.2M Feb 14  2019 initrd.img-4.19.232
+-rw-r--r-- ... 6.8M Dec 19 07:55 initrd.img-4.19.232-labserdev
+lrwxrwxrwx ... initrd-4.19.232 -> initrd.img-4.19.232
+lrwxrwxrwx ... initrd-4.19.232-labserdev -> initrd.img-4.19.232-labserdev
+```
+
+`lsinitramfs /boot/initrd.img-4.19.232-labserdev | grep 'lib/modules/4.19.232-labserdev'` 能看到 `usr/lib/modules/4.19.232-labserdev/...`（Debian /lib→usr/lib）。
+
+**重启后验收（还没加 serdev 子节点时）**：
+
+```text
+$ uname -r
+4.19.232-labserdev
+$ zcat /proc/config.gz | grep -E 'SERIAL_DEV_BUS|SERIAL_DEV_CTRL_TTYPORT'
+CONFIG_SERIAL_DEV_BUS=y
+CONFIG_SERIAL_DEV_CTRL_TTYPORT=y
+$ ls -l /dev/ttyS3
+crw-rw---- 1 root dialout 4, 67 ...
+$ ls -ld /sys/bus/serial
+drwxr-xr-x 4 root root 0 ...
+$ dmesg | grep -iE 'ttyS3|fe670000'
+[    0.425086] fe670000.serial: ttyS3 at MMIO 0xfe670000 (irq = 75, base_baud = 1500000) is a 16550A
+```
+
+**回滚**：SSH/串口能登录时，只需 `sudo sed -i 's/^uname_r=.*/uname_r=4.19.232/' /boot/uEnv/uEnvLubanCat2N-V3.txt && sync && sudo reboot`。旧 `Image-4.19.232`、`initrd-4.19.232`、`/lib/modules/4.19.232` 都没动过。
+
+##### 3.8.8 lab_esp 子节点与 labesp 驱动
+
+**设备树子节点 overlay**（`code/dts/lab_esp.dts`；只加子节点，vendor 的 uart3-m1 overlay 继续开）：
+
+```dts
+/dts-v1/;
+/plugin/;
+
+/ {
+	compatible = "rockchip,rk3568";
+
+	fragment@0 {
+		target = <&uart3>;
+
+		__overlay__ {
+			lab_esp {
+				compatible = "lubancat,labesp";
+			};
+		};
+	};
+};
+```
+
+`code/dts/Makefile` 的 `PLAIN` 列表加上了 `lab_esp.dts`。编译和离线预检：
+
+```bash
+cd ~/lubancat-repo/code/dts
+dtc -@ -I dts -O dtb -o lab_esp.dtbo lab_esp.dts
+fdtoverlay -i ~/lubancat/rk-kernel.dtb -o /tmp/merged-esp.dtb /tmp/u3m1.dtbo lab_esp.dtbo && echo MERGE_OK
+fdtget /tmp/merged-esp.dtb /serial@fe670000 status              # okay
+fdtget /tmp/merged-esp.dtb /serial@fe670000/lab_esp compatible  # lubancat,labesp
+fdtget /tmp/merged-esp.dtb /serial@fe670000 pinctrl-0           # 740
+```
+
+`740` = `0x2e4` 是 `uart3m1-xfer` 的 phandle（反编译确认其 `rockchip,pins = <3 RK_PC0 4 ...>, <3 RK_PB7 4 ...>`）。`fdtget` 的 node 和 property 必须分成两个参数，写成 `/serial@fe670000/status` 会报 `must have an even number of arguments`。
+
+上板（`lab_esp.dtbo` 放到 `/boot/dtb/overlay/`；uEnv 追加一行、在 vendor uart3-m1 之后）并重启后实测：
+
+```text
+$ ls -l /dev/ttyS3
+ls: cannot access '/dev/ttyS3': No such file or directory      ← 正常：serdev 接管
+$ cat /proc/device-tree/serial@fe670000/lab_esp/compatible; echo
+lubancat,labesp
+$ ls /sys/bus/serial/devices/
+serial0  serial0-0
+$ ls /sys/bus/serial/drivers/
+（空：还没 insmod labesp）
+dmesg:
+[    0.424654] fe670000.serial: ttyS3 at MMIO 0xfe670000 (irq = 75, base_baud = 1500000) is a 16550A
+[    0.424824] serial serial0: tty port ttyS3 registered
+```
+
+**完整驱动 `code/my_drivers/12_labesp/labesp.c`**（5.7K；用新内核树 `make` 实测零警告）：
+
+```c
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * labesp - serdev client demo for ESP-01S (UART3 on LubanCat-2N)
+ *
+ * 设备树子节点：compatible = "lubancat,labesp"
+ * 导出 /dev/labesp：write 送 AT 指令，read 收 ESP 的响应（原始字节流）
+ */
+#include <linux/module.h>
+#include <linux/serdev.h>
+#include <linux/of.h>
+#include <linux/miscdevice.h>
+#include <linux/fs.h>
+#include <linux/uaccess.h>
+#include <linux/slab.h>
+#include <linux/mutex.h>
+#include <linux/spinlock.h>
+#include <linux/kfifo.h>
+#include <linux/wait.h>
+#include <linux/jiffies.h>
+
+#define LABESP_NAME		"labesp"
+#define LABESP_BAUD		115200
+#define LABESP_FIFO_SIZE	4096
+#define LABESP_WRITE_MAX	256
+#define LABESP_TX_TIMEOUT	msecs_to_jiffies(1000)
+
+struct labesp {
+	struct serdev_device	*serdev;
+	struct miscdevice	mdev;
+	struct kfifo		rx;
+	spinlock_t		rx_lock;	/* 保护 kfifo 的写端 */
+	wait_queue_head_t	rq;		/* 有数据时唤醒 read */
+	struct mutex		read_lock;	/* 一次只允许一个 read */
+	struct mutex		write_lock;	/* 串行化用户 write */
+	unsigned int		baud;		/* 实际设置到的波特率 */
+};
+
+/* serdev 的接收回调：字节流，可能不带 \0、也不保证一条一条来；可以睡眠 */
+static int labesp_receive_buf(struct serdev_device *serdev,
+			      const unsigned char *data, size_t count)
+{
+	struct labesp *lab = serdev_device_get_drvdata(serdev);
+	unsigned long flags;
+	unsigned int copied;
+
+	spin_lock_irqsave(&lab->rx_lock, flags);
+	copied = kfifo_in(&lab->rx, data, count);
+	spin_unlock_irqrestore(&lab->rx_lock, flags);
+
+	if (copied)
+		wake_up_interruptible(&lab->rq);
+
+	return copied;
+}
+
+static const struct serdev_device_ops labesp_ops = {
+	.receive_buf  = labesp_receive_buf,
+	.write_wakeup = serdev_device_write_wakeup,
+};
+
+static ssize_t labesp_read(struct file *f, char __user *ubuf,
+			   size_t count, loff_t *ppos)
+{
+	struct labesp *lab = container_of(f->private_data, struct labesp, mdev);
+	unsigned int copied = 0;
+	int ret;
+
+	if (!count)
+		return 0;
+	if (count > LABESP_FIFO_SIZE)
+		count = LABESP_FIFO_SIZE;
+
+	if (mutex_lock_interruptible(&lab->read_lock))
+		return -ERESTARTSYS;
+
+	if (kfifo_is_empty(&lab->rx)) {
+		if (f->f_flags & O_NONBLOCK) {
+			mutex_unlock(&lab->read_lock);
+			return -EAGAIN;
+		}
+		ret = wait_event_interruptible(lab->rq,
+					       !kfifo_is_empty(&lab->rx));
+		if (ret) {
+			mutex_unlock(&lab->read_lock);
+			return ret;
+		}
+	}
+
+	ret = kfifo_to_user(&lab->rx, ubuf, count, &copied);
+	mutex_unlock(&lab->read_lock);
+	if (ret)
+		return ret;
+	return copied;
+}
+
+static ssize_t labesp_write(struct file *f, const char __user *ubuf,
+			    size_t count, loff_t *ppos)
+{
+	struct labesp *lab = container_of(f->private_data, struct labesp, mdev);
+	unsigned char kbuf[LABESP_WRITE_MAX];
+	size_t n;
+	int ret;
+
+	if (!count)
+		return 0;
+
+	n = min(count, (size_t)sizeof(kbuf));
+	if (copy_from_user(kbuf, ubuf, n))
+		return -EFAULT;
+
+	if (mutex_lock_interruptible(&lab->write_lock))
+		return -ERESTARTSYS;
+
+	/* 必须设 .write_wakeup：serdev_device_write() 带超时时会检查它 */
+	ret = serdev_device_write(lab->serdev, kbuf, n, LABESP_TX_TIMEOUT);
+	mutex_unlock(&lab->write_lock);
+	if (ret < 0) {
+		dev_err(&lab->serdev->dev, "serdev_device_write failed: %d\n", ret);
+		return ret;
+	}
+	return n;
+}
+
+static const struct file_operations labesp_fops = {
+	.owner  = THIS_MODULE,
+	.read   = labesp_read,
+	.write  = labesp_write,
+	.llseek = no_llseek,
+};
+
+static int labesp_probe(struct serdev_device *serdev)
+{
+	struct device *dev = &serdev->dev;
+	struct labesp *lab;
+	int ret;
+
+	lab = devm_kzalloc(dev, sizeof(*lab), GFP_KERNEL);
+	if (!lab)
+		return -ENOMEM;
+
+	lab->serdev = serdev;
+	spin_lock_init(&lab->rx_lock);
+	mutex_init(&lab->read_lock);
+	mutex_init(&lab->write_lock);
+	init_waitqueue_head(&lab->rq);
+
+	ret = kfifo_alloc(&lab->rx, LABESP_FIFO_SIZE, GFP_KERNEL);
+	if (ret) {
+		dev_err(dev, "kfifo_alloc failed: %d\n", ret);
+		return ret;
+	}
+
+	/* 先准备好回调和私有数据，再 open：open 之后就可能收到字节 */
+	serdev_device_set_drvdata(serdev, lab);
+	serdev_device_set_client_ops(serdev, &labesp_ops);
+
+	ret = serdev_device_open(serdev);
+	if (ret) {
+		dev_err(dev, "serdev_device_open failed: %d\n", ret);
+		goto err_free_fifo;
+	}
+
+	/* 4.19 的 ttyport_open() 默认打开 CRTSCTS；本接线没接 RTS/CTS */
+	serdev_device_set_flow_control(serdev, false);
+	lab->baud = serdev_device_set_baudrate(serdev, LABESP_BAUD);
+	if (lab->baud != LABESP_BAUD)
+		dev_warn(dev, "set baudrate %u, wanted %u\n",
+			 lab->baud, LABESP_BAUD);
+
+	lab->mdev.minor = MISC_DYNAMIC_MINOR;
+	lab->mdev.name  = LABESP_NAME;
+	lab->mdev.fops  = &labesp_fops;
+	lab->mdev.mode  = 0666;
+
+	ret = misc_register(&lab->mdev);
+	if (ret) {
+		dev_err(dev, "misc_register failed: %d\n", ret);
+		goto err_close;
+	}
+
+	dev_info(dev, "labesp probe ok: baud=%u, /dev/%s ready\n",
+		 lab->baud, LABESP_NAME);
+	return 0;
+
+err_close:
+	serdev_device_close(serdev);
+err_free_fifo:
+	kfifo_free(&lab->rx);
+	return ret;
+}
+
+static void labesp_remove(struct serdev_device *serdev)
+{
+	struct labesp *lab = serdev_device_get_drvdata(serdev);
+
+	misc_deregister(&lab->mdev);
+	serdev_device_close(serdev);
+	kfifo_free(&lab->rx);
+	dev_info(&serdev->dev, "labesp removed\n");
+}
+
+static const struct of_device_id labesp_of_match[] = {
+	{ .compatible = "lubancat,labesp" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, labesp_of_match);
+
+static struct serdev_device_driver labesp_driver = {
+	.driver = {
+		.name		= LABESP_NAME,
+		.of_match_table	= labesp_of_match,
+	},
+	.probe	= labesp_probe,
+	.remove	= labesp_remove,
+};
+module_serdev_device_driver(labesp_driver);
+
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("serdev client demo: ESP-01S AT over UART3 (LubanCat-2N)");
+```
+
+`12_labesp/Makefile` 与 09_labssd 的模板相同（`obj-m += labesp.o`，`KDIR ?= $(HOME)/lubancat/kernel`，`ARCH=arm64`，`CROSS_COMPILE=aarch64-linux-gnu-`，`M=$(CURDIR)`）。编译后 `modinfo labesp.ko`：`license: GPL`，`vermagic: 4.19.232-labserdev SMP mod_unload aarch64`。
+
+**实测 1：probe 与节点**
+
+```text
+$ sudo insmod /tmp/labesp.ko
+$ dmesg | tail -15
+[ 3465.731294] labesp: loading out-of-tree module taints kernel.
+[ 3465.734116] of_dma_request_slave_channel: dma-names property of node '/serial@fe670000' missing or empty
+[ 3465.734248] ttyS3 - failed to request DMA, use interrupt mode
+[ 3465.735944] labesp serial0-0: labesp probe ok: baud=115200, /dev/labesp ready
+$ ls -l /dev/labesp
+crw-rw-rw- 1 root root 10, 54 ...
+$ ls -l /sys/bus/serial/drivers/labesp/
+lrwxrwxrwx ... serial0-0 -> ../../../../devices/platform/fe670000.serial/serial0/serial0-0
+```
+
+`dma-names missing` / `failed to request DMA, use interrupt mode` 是 8250 首次 open 时尝试 DMA 失败后自动回退中断模式（设备树没给 `dma-names`），**不是 probe 失败**；115200 的 AT 小数据量用中断模式足够。`taints kernel` 是外部模块的正常提示。
+
+**实测 2：/dev/labesp 收 AT**
+
+```text
+$ sudo timeout 20 cat -v /dev/labesp
+AT^M
+^M
+OK^M
+
+$ sudo timeout 20 cat -v /dev/labesp
+AT+GMR^M
+AT version:1.7.4.0(Jul  8 2020 15:53:04)^M
+SDK version:3.0.5-dev(52383f9)^M
+compile time:Aug 28 2020 14:37:33^M
+OK^M
+```
+
+写 `/dev/labesp` 的命令与 tty 路一样，只是不再需要 `stty`——波特率/8N1/无流控在 probe 里设好。
+
+**实测 3：生命周期**
+
+```text
+$ sudo rmmod labesp
+[ 3704.251712] labesp serial0-0: labesp removed
+$ ls -l /dev/labesp        → No such file or directory
+$ ls -l /sys/bus/serial/drivers/   → 空（labesp 目录消失）
+$ ls -l /dev/ttyS3         → 仍 No such file（lab_esp 子节点还在）
+$ sudo insmod /tmp/labesp.ko
+[ 3763.849656] labesp serial0-0: labesp probe ok: baud=115200, /dev/labesp ready
+$ ls -l /dev/labesp        → crw-rw-rw- 1 root root 10, 54
+```
+
+**注意点**
+
+- `rmmod` 前先停掉读 `/dev/labesp` 的进程（`cat`），否则模块被占用报 `in use`；本驱动 remove 顺序是 `misc_deregister → serdev_device_close → kfifo_free`。
+- 要回到用户态 `/dev/ttyS3`：注释掉 uEnv 里 `dtoverlay=/dtb/overlay/lab_esp.dtbo` 那一行 → `sync` → `reboot`；**不用换回旧内核**（`SERIAL_DEV_BUS` 开着但无子节点时，8250 照常注册 ttyS3）。
+- 重新做 3.1–3.7 的外部模块（labssd/labdht11 等）要按新内核重编；旧 `.ko` 的 vermagic 是 4.19.232，新内核下 `insmod` 会 `invalid module format`。
+
+##### 3.8.9 serdev 段常见报错
+
+| 现象 | 根因 / 处理 |
+|---|---|
+| `olddefconfig` 后 `kernelrelease` 还是旧值 | `auto.conf` 未刷新；先 `make ... prepare` 或直接 build 触发 syncconfig |
+| `/dev/ttyS3` 还在、`/sys/bus/serial` 不存在 | 新内核没真正跑起来（`uname -r` 不对）/ overlay 的子节点没生效 |
+| 加了 `lab_esp` 后 `/dev/ttyS3` 消失 | 正常；serdev 接管了该口 |
+| `/sys/bus/serial/devices/` 没设备 | 子节点没被识别：查 `/proc/device-tree/serial@fe670000/lab_esp/compatible`、uEnv 是否启用 `lab_esp.dtbo`、`uname -r` |
+| `insmod` 成功但 `probe` 没运行 | 查 `/sys/bus/serial/drivers/`、`lsmod`；OF compatible 必须逐字是 `lubancat,labesp` |
+| AT 完全没响应 | 先看 probe 里 `baud=` 是否 115200；**`serdev_device_set_flow_control(serdev, false)` 是否漏了**（ttyport_open 默认 CRTSCTS）；再查独立 3.3V 与 TX/RX |
+| `serdev_device_write` 返回 `-EINVAL` | `serdev_device_ops` 没设 `.write_wakeup = serdev_device_write_wakeup` |
+| `write` 返回 `-ETIMEDOUT` | 对端没响应/流控/线断；检查 flow control 与接线 |
+| `rmmod` 报 `in use` | 还有 `cat /dev/labesp` 阻塞读；先 Ctrl-C 结束 |
+| dmesg 里有 `failed to request DMA, use interrupt mode` | 无 `dma-names`，8250 正常回退中断模式；115200 的 AT 不受影响 |
+| 想彻底回旧内核 | 改 uEnv `uname_r=4.19.232`（`/boot/initrd-4.19.232` 已备好）→ `sync` → `reboot` |
+
+##### 3.8.10 serdev 段验收
+
+- [x] `uname -r` = `4.19.232-labserdev`；`/proc/config.gz` 显示 `SERIAL_DEV_BUS=y`、`SERIAL_DEV_CTRL_TTYPORT=y`
+- [x] 新内核下（无子节点）`/dev/ttyS3` 仍在
+- [x] `lab_esp.dts` 合并后 `status=okay`、`lab_esp/compatible=lubancat,labesp`、`pinctrl-0=0x2e4`
+- [x] 挂子节点重启后 `/dev/ttyS3` 消失；`/sys/bus/serial/devices/` 出现 `serial0`、`serial0-0`
+- [x] `insmod labesp.ko` → `labesp probe ok: baud=115200, /dev/labesp ready`；`/dev/labesp` 为 `10,54`
+- [x] `AT` → OK；`AT+GMR` → AT 1.7.4.0 / SDK 3.0.5-dev
+- [x] `rmmod` → `labesp removed`，`/dev/labesp` 消失；再次 `insmod` 能重新 probe
+- [x] 说得清 tty 路（`/dev/ttyS3`）和 serdev 路（`/dev/labesp`）的区别与切换方法
 
 **阶段验收**：四个可跑通的驱动（input 按键 / I2C-SSD1306 / 单总线 DHT / serdev-ESP01S）+ 一个统一用户态程序：**采集温湿度 → 刷 OLED → 经 ESP-01S 上报一行 JSON**。
 
@@ -7804,6 +8229,8 @@ ew_device 免重启实例化**跑通：probe ok、/dev/labssd(10,54)、dd 1024 �
 | 2026-12-16 | **阶段 3.7 打通（DHT11）**：40pin 针 7 = GPIO3_B0（全局 104）；`lab_dht11.dtbo` + `labdht11.ko`（platform + gpiod + IIO）。实测 `probe ok`、`iio:device1` name=`lab-dht11`、`in_temp_input=19000`（19.000°C）、`in_humidityrelative_input=61000`（61.000%RH），`raw: 3d 00 13 00 50` 校验成立。踩坑：① 无 `CONFIG_DHT11`，只能自写；② `.driver_module` 在 4.19 的 `iio_info` 里不存在；③ 换算连错两次——先按 DHT22 的 16 位格式算出 51220/156160，后又在外面多乘 100 算出 1900000/6200000，最终 `buf[0]*1000 + buf[1]*100`；④ `rmmod` 没加 sudo 报 EPERM；⑤ `remove()` 没打日志时 dmesg 看不到 removed；⑥ `dev_info("raw")` 会把 dmesg 混进 `cat` 的 stdout |
 
 | 2026-12-17 | **阶段 3.8 用户态段打通（UART3_M1 + ESP-01S）**：uEnv 追加 `rk356x-lubancat-uart3-m1-overlay.dtbo` → `/dev/ttyS3`（4,67）、`status=okay`、dmesg `ttyS3 at MMIO 0xfe670000 (irq=75, base_baud=1500000) is a 16550A`；8↔10 回环收到 `loop-uart3`。ESP-01S 改用独立 3.3V + 共地：AT 1.7.4.0 / SDK 3.0.5-dev；STAIP 192.168.1.15、STAMAC 8c:aa:b5:cf:30:08；PC 192.168.1.10:8080 收到 `RECV: hello from esp01s`（client: 192.168.1.15:14846）。踩坑：① 板载 3.3V 给 ESP 供电 → SSH 断、全 NO-CARRIER，改独立 3.3V 恢复（纪实第十八章）；② `hexdump -C` 不足 16 字节不输出，误以为 AT 慢，改 `cat -v`；③ `uart3-m0` 与 I2C3 冲突，必须 m1；④ `CONFIG_SERIAL_DEV_BUS` 未编入内核，serdev 段未做 |
+
+| 2026-12-19 | **阶段 3.8 内核 serdev 段打通（UART3 + ESP-01S + labesp）**：重编内核开 `SERIAL_DEV_BUS=y`、`SERIAL_DEV_CTRL_TTYPORT=y`，`LOCALVERSION=-labserdev` → `4.19.232-labserdev`；新 `Image-4.19.232-labserdev`（25M）、新模块 `/lib/modules/4.19.232-labserdev`（221M）、新 initrd（6.8M）。坑：无后缀 `/boot/initrd` 优先于 `initrd-${uname_r}`，改成带版本名软链并删 `/boot/initrd`，只改 uEnv `uname_r` 即可切换与回滚；`olddefconfig` 后 `auto.conf` 未刷新 → `kernelrelease` 还是旧值，须 `make prepare`；`update-initramfs` 会自动改 `/boot/initrd` 且报 fsck 警告（无害）。`lab_esp.dtbo` 只给 `&uart3` 加子节点 `compatible="lubancat,labesp"` → `/dev/ttyS3` 消失，`/sys/bus/serial/devices/serial0-0` 出现；`labesp.ko`（`serdev_device_driver` + misc `/dev/labesp` + kfifo `receive_buf` + `serdev_device_write`）probe ok baud=115200、AT→OK、AT+GMR→AT 1.7.4.0 / SDK 3.0.5-dev；`rmmod`→removed、重 `insmod` 可再 probe。注意：ttyport 默认 CRTSCTS 必须 `serdev_device_set_flow_control(serdev, false)`；不设 `.write_wakeup` 则 `serdev_device_write` 返回 `-EINVAL`；dmesg `failed to request DMA, use interrupt mode` 是正常回退 |
 
 ### 11.5 下次继续的三个入口
 
