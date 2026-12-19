@@ -69,3 +69,9 @@ while ($null -ne ($line = $reader.ReadLine())) { ...写日志... }
 - 板上 `envmon` 不用重启：下一轮它自己重试 `CIPSTART`，下一条成功应是 `seq=943`；
 - 这次 24h 连续记录在故障起就中断了，**修好后要重新计时**（`seq` 已到 942 的计数只能作为“中断前成功了多少条”的证据）；
 - 服务端接收器**绝不能靠“对端先关连接”才回去 accept**：必须有读超时 / 一行一连接。
+
+### 7. 恢复记录（2026-12-19 14:51 CST）
+
+关闭旧 PowerShell 窗口后，`Get-NetTCPConnection -LocalPort 8080 -State Listen` 抛 `ObjectNotFound`（等价“没有监听”，正常预期）。用改好的脚本重新启动接收端后，**板上的 envmon 不用重启就自动恢复**：`seq` 从 943 继续到 967（14:51:25 `seq=966 -> SENT`、14:51:31 `seq=967 -> SENT`）。
+
+为了使第二次 24h 烤机有干净的起点，14:51:34 `sudo systemctl restart envmon.service`：旧主进程 558 终止（status=15/TERM），新主进程 PID **5530**，14:51:35 `seq=1 -> SENT`、14:51:42 `seq=2 -> SENT`。**第二次 24h 起点 = 2026-12-19 14:51:34 CST，待 2026-12-20 14:51:34 CST 之后验收。**
