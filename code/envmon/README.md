@@ -265,5 +265,5 @@ journalctl -u envmon -n 10 --no-pager
 - 循环：`seq` 1→11 全部 `SENT`，PC 收到（`seq` 4–11 的日志片段）。
 - 断线重连：PC 接收端停掉后 `send payload failed` / `AT+CIPSTART ... failed`，程序不退出，`seq` 保持 3；接收端恢复后 `seq=4` 起重试成功，后续连续。
 - 重启自启：`reboot` 后 `uname -r`=`4.19.232-labserdev`，三模块自动加载，`/dev/labssd`、`/dev/labesp` 自动出现，`envmon.service` enabled + active，journal 持续 `SENT`。
-- 24h 烤机：第一次从 2026-12-19 12:36:22 CST 起，约 1.5 小时后在 seq=942 中断；第二次从 14:51:34 起（PID 5530、seq 从 1），用户于 2026-12-19 17:58 CST 回复已停止服务（主动中止，未满 24h），**两次都不计为通过**。
-- `.deb`：已构建 `build/envmon_1.0.0-1_arm64.deb`（146K，2026-12-19 12:58）；接下来原样安装作 v1 基线验收，再做 SSD1306 设备树化，去掉 `new_device` 后重打 `1.0.0-2`。当前尚未安装，详细计划见阶段 5 文档 5.3。
+- 24h 烤机：第一次从 2026-12-19 12:36:22 CST 起，约 1.5 小时后在 seq=942 中断；第二次从 14:51:34 起（PID 5530、seq 从 1），journal 显示 PID 5530 最后一次成功为 16:51:11 的 seq=1143，2026-12-19 16:51:17 以 status=15/TERM 退出（用户 17:58 CST 回复已停止）；未满 24h，**两次都不计为通过**。
+- `.deb`：已构建 `build/envmon_1.0.0-1_arm64.deb`（146K，2026-12-19 12:58）；**v1 已于 2026-12-19 18:01 安装，首次启动通过**：`envmon 1.0.0-1 arm64 install ok installed`，enabled+active，MainPID=11512、NRestarts=0，journal 从 seq=1 到 17，PC 日志实查 seq=1–26 连续。待 `reboot` 复验；之后做 SSD1306 设备树化、去掉 `new_device` 并重打 `1.0.0-2`，步骤见阶段 5 文档 5.3。
