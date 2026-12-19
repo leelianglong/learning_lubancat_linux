@@ -2,5 +2,12 @@
 /plugin/;
 
 &i2c3 {
-status = "okay";
+    status = "okay";
+    #address-cells = <1>;
+    #size-cells = <0>;
+
+    ssd1306@3c {
+        compatible = "lubancat,labssd";
+        reg = <0x3c>;
+    };
 };
