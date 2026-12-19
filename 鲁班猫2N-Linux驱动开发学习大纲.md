@@ -7771,6 +7771,165 @@ aarch64-linux-gnu-addr2line -e vmlinux -f 0xffff0000xxxxxxxx
 
 **交付清单**：代码仓库（按 `01_xxx/` 分目录，含 Makefile）、每个实验一段"现象-原因-解决"记录（**直接并入本目录的纪实文档**）、overlay 与 dts 补丁、可编译的 `.ko` 与 deb 包。
 
+#### 5.1 实测（2026-12-19）：WiFi 环境监测终端 MVP 全部打通
+
+**结论**：DHT11 → 四行 OLED → ESP-01S → TCP JSON → PC，systemd 开机自启，已在新内核下实测通过。代码在 `code/envmon/`（`envmon.c`、`font8x16.h`、`Makefile`、`README.md`、`envmon.service`、`envmon.modules.conf`）与 `tools/envmon_recv.ps1`。本节的实测命令与输出为当天真实数据。
+
+##### 5.1.1 接线（最终合并版）与电源
+
+| 40pin | 功能 | 接到 |
+|---|---|---|
+| 1 | 3.3V | SSD1306 VCC |
+| 3 | I2C3_SDA | SSD1306 SDA |
+| 5 | I2C3_SCL | SSD1306 SCL |
+| 6 | GND | ESP GND + ESP 独立 3.3V 电源 GND |
+| 7 | GPIO3_B0 | DHT11 DATA |
+| 8 | UART3_TX_M1 | ESP RXD |
+| 10 | UART3_RX_M1 | ESP TXD |
+| 17 | 3.3V | DHT11 VCC（**本次实际由另一块 ST 板的 3.3V 供电**；两路 3.3V 不能同时接） |
+| 9 | GND | SSD1306 GND |
+| 14 | GND | DHT11 GND |
+| 2、4 | 5V | 不接 |
+
+- ESP 的 VCC 和 EN 都接**独立 3.3V**，GND 与板子针 6 共地；EN 不要接板子 3.3V 排针（之前板子掉网事故见纪实第十八章）；
+- DHT11 用外接 ST 板 3.3V 时，ST 板 GND 必须与鲁班猫 GND 共地；DHT 的 GND 同时接到板子针 14；
+- 7（DHT 数据）、3/5（I2C3）、8/10（UART3）互不冲突；`lab_i2c3`、`lab_dht11`、`uart3-m1`、`lab_esp` 的 overlay 都开。
+
+##### 5.1.2 Block 0：新内核下恢复三个设备
+
+新内核把旧 `4.19.232` 的外部模块 vesmagic 作废，`labssd.ko`、`labdht11.ko` 必须在新内核树下 `make clean && make` 重编；`labesp.ko` 已在 3.8 编好。然后 scp 到板端 `/tmp`：
+
+```bash
+sudo insmod /tmp/labesp.ko
+sudo insmod /tmp/labssd.ko
+echo labssd 0x3c | sudo tee /sys/bus/i2c/devices/i2c-3/new_device
+sudo insmod /tmp/labdht11.ko
+```
+
+实测 dmesg：
+
+```text
+labesp serial0-0: labesp probe ok: baud=115200, /dev/labesp ready
+labssd 3-003c: probe ok: addr=0x3c, /dev/labssd ready
+lab-dht11 lab-dht11: probe ok: DHT11 on GPIO3_B0 (global 104)
+```
+
+- `/dev/labssd` = `10, 53`；`/dev/labesp` = `10, 54`；
+- `iio:device1` 的 `name = lab-dht11`，读数 `in_temp_input = 19000`、`in_humidityrelative_input = 59000`（之后在 55–59%RH 间波动，温度 19.8 左右）；
+- **踩坑**：第一次 `new_device` 报 `labssd 3-003c: i2c write failed: -6 (want 26)` / `init sequence failed: -6`；`-6` = `-ENXIO` → I2C 地址无 ACK，不是驱动逻辑错。先 `echo 0x3c | sudo tee /sys/bus/i2c/devices/i2c-3/delete_device`，`sudo i2cdetect -y 3` 扫到 `3c`，再 `echo labssd 0x3c | sudo tee .../new_device` 就 probe ok 了。之前不要先怀疑驱动，先查 OLED 的 VCC/GND/SDA/SCL 与供电。
+
+##### 5.1.3 统一用户态程序 `envmon`
+
+- 文件：`code/envmon/envmon.c`，约 380 行；`font8x16.h` 是从内核 `lib/fonts/font_8x16.c` 抽取 ASCII 32–126 的 8×16 字库（95 个 glyph，1520 字节，GPL-2.0）。
+- 参数：`envmon [--host 192.168.1.10] [--port 8080] [--interval 5] [--once] [--verbose]`；默认 host=192.168.1.10、port=8080、interval=5。
+- **DHT 查找**：扫描 `/sys/bus/iio/devices/iio:device*/name`，按 `name == "lab-dht11"` 找，**不写死 iio:device1**；读两个 sysfs 的毫值，显示/JSON 时除以 1000 与 100（19000→19.0）。
+- **OLED**：
+  - 128×64、1024 字节；`fb[(y/8)*128 + x]`，bit `(y%8)` 是页内行；
+  - 每帧四行（y=0/16/32/48，8×16 字体，16 列 × 4 行）：
+    `LABCAT ENVMON` / `T:19.8C H:56.0%` / `TIME:12:36:22` / `SENT:1`；
+  - **必须每次 open→write(1024)→close**：`labssd` 的 fops `.llseek = no_llseek` 且 `labssd_write` 用 `*ppos`，写完 1024 后 `*ppos=1024`，同一 fd 再写会 `-EINVAL`；**不要用 `lseek(fd,0)`**（no_llseek 会 `-ESPIPE`）。第一版计划的 lseek 复位是错的，已按实际驱动改。
+  - 8×16 font 的 bit7 是左边，页面字节 bit0 是最上面一行；实测文字方向正常（若换模块方向不同要改 `fb_draw_text` 的位映射）。
+- **AT**（通过 `/dev/labesp`，serdev）：`AT` → `ATE0` → `AT+CIPCLOSE`（无连接会 ERROR，忽略）→ `AT+CIPMUX=0`；每条数据 `AT+CIPSTART="TCP","192.168.1.10",8080`（等 `CONNECT`/`OK`）→ `AT+CIPSEND=<len>`（等 `>`）→ 写 JSON → 等 `SEND OK` → `AT+CIPCLOSE`。非阻塞 open + `poll()` 超时（2s/5s）。`len` 用 `snprintf` 返回值（含末尾 `\n`）。
+- **JSON**（一行一条，`\n` 结尾）：
+  ```json
+  {"ts":"2026-12-19T12:37:00","seq":7,"temp_c":19.8,"humi_pct":56.0}
+  ```
+  `seq` 只在 `SEND OK` 后加 1，失败不消耗号，下一轮复用同一 seq 重试。
+- **失败行为**：`send_report()` 失败返回 -1，主循环只打印 `SEND ERR` 继续下一轮；下一次 `AT+CIPCLOSE` + `CIPSTART` 重连。`--once` 则返回非 0。
+- **Makefile 坑**：`CC ?= aarch64-linux-gnu-gcc` 会被 GNU make 内建的 `CC=cc` 抢先（`?=` 不覆盖），结果在 WSL 编出 x86-64 ELF，板上报 `/tmp/envmon: 1: /tmp/envmon:ELF: not found`、乱码。必须写 `CC = aarch64-linux-gnu-gcc`，`make clean && make`，`file envmon` 看到 `ARM aarch64` 才对。
+
+##### 5.1.4 Block 2 实测：`--once`
+
+```console
+$ sudo /tmp/envmon --host 192.168.1.10 --port 8080 --once
+envmon: T=19.8C H=57.0% seq=1 -> SENT
+$ echo $?
+0
+```
+
+PC 端 `envmon_recv.ps1` 日志多出对应 JSON 一行；OLED 四行显示正常（已确认字形方向正确）。
+
+##### 5.1.5 Block 3 实测：主循环与断线重连
+
+`sudo timeout 70 /tmp/envmon --host 192.168.1.10 --port 8080 --interval 5`：
+
+- 终端 `seq` 1→11 全部 `SENT`；PC 日志最后 `seq` 4→11 连续（之前 `seq` 1–3 在更早的日志行里）；
+- 相邻时间约 6–7 秒（代码是每次发送完再 `sleep(5)`，再加 AT 耗时；不是精确 5 秒）；
+- 温湿度 19.8°C、58→57%RH。
+
+断线重连（PC 接收端 Ctrl+C 停 15–20 秒）：
+
+```text
+envmon: T=19.0C H=59.0% seq=3 -> SENT
+envmon: send payload failed
+envmon: T=19.0C H=59.0% seq=3 -> SEND ERR
+envmon: AT+CIPSTART 192.168.1.10:8080 failed
+envmon: T=19.0C H=59.0% seq=3 -> SEND ERR
+envmon: AT+CIPSTART ... failed
+envmon: T=19.0C H=59.0% seq=3 -> SEND ERR
+envmon: T=19.0C H=58.0% seq=4 -> SENT
+...
+envmon: T=19.4C H=59.0% seq=14 -> SENT
+```
+
+PC 恢复监听后从 `seq=4` 起重连续上（日志到 `seq=15`）。程序未退出，`seq` 继续。
+
+##### 5.1.6 Block 4 实测：systemd 开机自启
+
+安装：
+
+```bash
+sudo install -m 0755 /tmp/envmon /usr/local/bin/envmon
+sudo mkdir -p /lib/modules/4.19.232-labserdev/extra
+sudo cp /tmp/labdht11.ko /tmp/labssd.ko /tmp/labesp.ko /lib/modules/4.19.232-labserdev/extra/
+sudo depmod -a 4.19.232-labserdev
+printf '%s\n' labdht11 labssd labesp | sudo tee /etc/modules-load.d/envmon.conf
+# envmon.service 见 code/envmon/envmon.service（systemd unit），拷到 /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now envmon.service
+```
+
+`envmon.service` 要点：`After=systemd-modules-load.service`；`ExecStartPre` 先 modprobe 三个模块；再 `[ -d /sys/bus/i2c/devices/3-003c ] || echo labssd 0x3c > /sys/bus/i2c/devices/i2c-3/new_device`；`ExecStart=/usr/local/bin/envmon --host 192.168.1.10 --port 8080 --interval 5`；`Restart=always`；`RestartSec=3`；`WantedBy=multi-user.target`。
+
+`sudo reboot` 后实测：
+
+```console
+$ uname -r
+4.19.232-labserdev
+$ lsmod | grep -E 'labdht11|labssd|labesp'
+labesp                 16384  1
+labssd                 16384  0
+labdht11               16384  0
+$ ls -l /dev/labssd /dev/labesp
+crw-rw-rw- 1 root root 10, 54 ... /dev/labesp
+crw-rw-rw- 1 root root 10, 53 ... /dev/labssd
+$ systemctl is-enabled envmon.service
+enabled
+$ systemctl is-active envmon.service
+active
+```
+
+`systemctl status` 显示 `Active: active (running) since Sat 2026-12-19 12:36:22 CST`、四个 ExecStartPre 全部 `SUCCESS`、Main PID=558；journal：
+
+```text
+Dec 19 12:37:00 lubancat envmon[558]: envmon: T=19.8C H=56.0% seq=7 -> SENT
+...
+Dec 19 12:38:59 lubancat envmon[558]: envmon: T=19.8C H=55.0% seq=26 -> SENT
+```
+
+PC 接收端在板子重启后自动继续收到 JSON。**Block 4 通过**。
+
+##### 5.1.7 验收状态（截至 2026-12-19 12:40）
+
+- [x] Block 0：新内核下 `labssd`/`labdht11`/`labesp` 恢复；DHT 19000/59000
+- [x] Block 1：PC 持续接收端 + 手工 67 字节 JSON 冒烟
+- [x] Block 2：`envmon --once` → `T=19.8C H=57.0% seq=1 -> SENT`，退出码 0，OLED 正常
+- [x] Block 3：循环 `seq` 连续；断线重连后不退出、继续
+- [x] Block 4：`reboot` 后 modules-load、`/dev/labssd`、`/dev/labesp`、`envmon.service` enabled + active，PC 持续收到 JSON
+- [x] README + `envmon.service` + `tools/envmon_recv.ps1` 已入库
+- [ ] `.deb` 打包（可选，尚未做）
+- [ ] 24h 烤机验收：从 2026-12-19 12:36:22 CST 起；次日检查 `journalctl`、`seq` 连续性、`NRestarts`
+
 ---
 
 ## 五、每周节奏与里程碑
@@ -8231,6 +8390,8 @@ ew_device 免重启实例化**跑通：probe ok、/dev/labssd(10,54)、dd 1024 �
 | 2026-12-17 | **阶段 3.8 用户态段打通（UART3_M1 + ESP-01S）**：uEnv 追加 `rk356x-lubancat-uart3-m1-overlay.dtbo` → `/dev/ttyS3`（4,67）、`status=okay`、dmesg `ttyS3 at MMIO 0xfe670000 (irq=75, base_baud=1500000) is a 16550A`；8↔10 回环收到 `loop-uart3`。ESP-01S 改用独立 3.3V + 共地：AT 1.7.4.0 / SDK 3.0.5-dev；STAIP 192.168.1.15、STAMAC 8c:aa:b5:cf:30:08；PC 192.168.1.10:8080 收到 `RECV: hello from esp01s`（client: 192.168.1.15:14846）。踩坑：① 板载 3.3V 给 ESP 供电 → SSH 断、全 NO-CARRIER，改独立 3.3V 恢复（纪实第十八章）；② `hexdump -C` 不足 16 字节不输出，误以为 AT 慢，改 `cat -v`；③ `uart3-m0` 与 I2C3 冲突，必须 m1；④ `CONFIG_SERIAL_DEV_BUS` 未编入内核，serdev 段未做 |
 
 | 2026-12-19 | **阶段 3.8 内核 serdev 段打通（UART3 + ESP-01S + labesp）**：重编内核开 `SERIAL_DEV_BUS=y`、`SERIAL_DEV_CTRL_TTYPORT=y`，`LOCALVERSION=-labserdev` → `4.19.232-labserdev`；新 `Image-4.19.232-labserdev`（25M）、新模块 `/lib/modules/4.19.232-labserdev`（221M）、新 initrd（6.8M）。坑：无后缀 `/boot/initrd` 优先于 `initrd-${uname_r}`，改成带版本名软链并删 `/boot/initrd`，只改 uEnv `uname_r` 即可切换与回滚；`olddefconfig` 后 `auto.conf` 未刷新 → `kernelrelease` 还是旧值，须 `make prepare`；`update-initramfs` 会自动改 `/boot/initrd` 且报 fsck 警告（无害）。`lab_esp.dtbo` 只给 `&uart3` 加子节点 `compatible="lubancat,labesp"` → `/dev/ttyS3` 消失，`/sys/bus/serial/devices/serial0-0` 出现；`labesp.ko`（`serdev_device_driver` + misc `/dev/labesp` + kfifo `receive_buf` + `serdev_device_write`）probe ok baud=115200、AT→OK、AT+GMR→AT 1.7.4.0 / SDK 3.0.5-dev；`rmmod`→removed、重 `insmod` 可再 probe。注意：ttyport 默认 CRTSCTS 必须 `serdev_device_set_flow_control(serdev, false)`；不设 `.write_wakeup` 则 `serdev_device_write` 返回 `-EINVAL`；dmesg `failed to request DMA, use interrupt mode` 是正常回退 |
+
+| 2026-12-19 下午 | **阶段 5 综合项目 MVP 全部打通**：DHT11→4 行 OLED→ESP-01S→TCP JSON→PC，`envmon --once` 退出码 0（19.8°C/57.0%RH）、循环 seq 1→11 连续、PC 停止 15–20 秒后程序不退出且恢复后 seq=4 继续到 15、`reboot` 后 systemd 自启并自动重载 labdht11/labssd/labesp，12:36:22 起已连续 seq 26。坑：`CC ?=` 不覆盖 make 内置 CC=cc → 编出 x86-64，板上报 `ELF: not found` 乱码，改 `CC = aarch64-linux-gnu-gcc`；`labssd` 首次 new_device `-6 ENXIO`，delete_device → i2cdetect 见 3c → new_device 即 ok；`labssd .llseek=no_llseek` 必须每帧 open→write(1024)→close，不能 lseek 复位；实际节拍 6–7 s（发送完再 sleep 5）。代码 `code/envmon/`、`tools/envmon_recv.ps1`；24h 烤机进行中，`.deb` 待做 |
 
 ### 11.5 下次继续的三个入口
 

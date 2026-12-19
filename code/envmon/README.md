@@ -1,0 +1,165 @@
+# envmon — LubanCat-2N WiFi 环境监测终端（阶段 5）
+
+> 2026-12-19 在 LubanCat-2N V3 上实测通过：DHT11 采集 → SSD1306 显示 → ESP-01S 经 TCP 向 PC 发送一行 JSON；systemd 已 enable，重启后可自动恢复。
+
+## 文件
+
+| 文件 | 说明 |
+|---|---|
+| `envmon.c` | 主程序：读 DHT11、刷 OLED、AT 收发、JSON 上报 |
+| `font8x16.h` | 8×16 ASCII 字库（从 Linux 4.19 `lib/fonts/font_8x16.c` 抽取 32–126） |
+| `Makefile` | 交叉编译（默认 `aarch64-linux-gnu-gcc`） |
+| `envmon.service` | systemd 单元（安装到 `/etc/systemd/system/`） |
+| `envmon.modules.conf` | 开机加载模块名单（安装到 `/etc/modules-load.d/envmon.conf`） |
+| `../../tools/envmon_recv.ps1` | Windows PowerShell 端 TCP 接收器 |
+
+## 40pin 接线（三个硬件合并）
+
+| 40pin | 功能 | 接到 |
+|---|---|---|
+| 1 | 3.3V | SSD1306 VCC |
+| 3 | I2C3_SDA | SSD1306 SDA |
+| 5 | I2C3_SCL | SSD1306 SCL |
+| 6 | GND | ESP GND + ESP 独立 3.3V 电源 GND |
+| 7 | GPIO3_B0 | DHT11 DATA |
+| 8 | UART3_TX_M1 | ESP RXD |
+| 10 | UART3_RX_M1 | ESP TXD |
+| 17 | 3.3V | DHT11 VCC（若不用外部 3.3V；不能与外部 3.3V 同时接） |
+| 9 | GND | SSD1306 GND |
+| 14 | GND | DHT11 GND |
+| 2、4 | 5V | 不接 |
+
+- ESP 的 VCC 和 EN/CH_PD 都接**独立 3.3V**（≥300 mA）；RST 接 3.3V 或悬空；GPIO0/GPIO2 悬空。
+- ESP 一定要和板子共地；不要用板子的 3.3V 排针给它供电（3.8 掉网事故见主线文档纪实第十八章）。
+- DHT11 本次实际 VCC 由另一块 ST 板的 3.3V 供给，**它的 GND 必须与鲁班猫 GND 共地**；DHT 的 GND 接针 14、DATA 接针 7。
+- OLED 模块丝印顺序不是统一的，按 VCC/GND/SDA/SCL 丝印找脚；SDA=针 3，SCL=针 5。
+- 接线前断电。
+
+## 内核 / overlay / 模块前提
+
+- 内核：`uname -r` 必须是 `4.19.232-labserdev`（`SERIAL_DEV_BUS=y`、`SERIAL_DEV_CTRL_TTYPORT=y`）。
+- 需要开启的 overlay：`lab_i2c3.dtbo`（I2C3）、`lab_dht11.dtbo`（DHT11）、`rk356x-lubancat-uart3-m1-overlay.dtbo` + `lab_esp.dtbo`（UART3/serdev）。
+- 三个模块都在 `/lib/modules/4.19.232-labserdev/extra/`：`labdht11.ko`、`labssd.ko`、`labesp.ko`；`depmod -a 4.19.232-labserdev` 后 `modprobe` 能找到。
+- 三个模块必须用当前内核树重编（`make clean && make`），`modinfo *.ko | grep vermagic` 应为 `4.19.232-labserdev ...`。
+- 开机自动加载：`envmon.modules.conf` → `/etc/modules-load.d/envmon.conf`，内容为 `labdht11`、`labssd`、`labesp` 三行。
+- SSD1306 的 i2c client 不在设备树里：service 的 `ExecStartPre` 做 `echo labssd 0x3c > /sys/bus/i2c/devices/i2c-3/new_device`。
+- DHT11 的 IIO 设备号可能不是 `iio:device1`——程序按 `name == "lab-dht11"` 扫描，不写死编号。
+
+## 编译
+
+```bash
+cd ~/lubancat-repo/code/envmon
+make
+file envmon
+```
+
+必须显示 **ARM aarch64**。注意 `Makefile` 里是 `CC = aarch64-linux-gnu-gcc`，**不能写 `CC ?=`**：GNU make 自带 `CC=cc` 的默认值，`?=` 不会覆盖它，结果 WSL 用本机 gcc 编出 x86-64 的 ELF，在板子上会报 `/tmp/envmon: 1: /tmp/envmon:ELF: not found` 那一串乱码。
+
+```bash
+scp envmon cat@<板子IP>:/tmp/
+sudo install -m 0755 /tmp/envmon /usr/local/bin/envmon
+```
+
+## 运行
+
+```bash
+envmon [--host 192.168.1.10] [--port 8080] [--interval 5] [--once] [--verbose]
+```
+
+- `--once`：采一次、刷 OLED、发一次后退出，成功返回 0；
+- 不带 `--once`：按 `--interval` 循环，失败不退出；`seq` 只在 `SEND OK` 后加 1，失败重试会重用同一个号；
+- 实测发送节拍约 6–7 秒（`sleep(5)` 加每次 AT 的耗时），不是精确 5 秒。
+
+JSON 一行一条（`\n` 结尾）：
+
+```json
+{"ts":"2026-12-19T12:36:22","seq":1,"temp_c":19.8,"humi_pct":56.0}
+```
+
+OLED 四行（8×16 字库，16 列 × 4 行）：
+
+```text
+LABCAT ENVMON
+T:19.8C H:56.0%
+TIME:12:36:22
+SENT:1
+```
+
+实现注意：
+
+- `/dev/labssd` 的 fops 是 `.llseek = no_llseek`，`labssd_write` 又用 `*ppos`；写满 1024 字节后 `off == 1024`，下一次写会 `-EINVAL`。所以每帧都是 **open → write(1024) → close**，不能用 `lseek(fd,0)` 复位；
+- OLED 帧缓冲：`fb[(y/8)*128 + x]`，bit `(y%8)` 对应页内行；画字用 8×16 font，每行 y=0/16/32/48；
+- `/dev/labesp` 是 serdev misc 设备：非阻塞 open + `poll()` 等超时；`AT+CIPSTART` 等 `OK`（前面还会回 `CONNECT`）；`AT+CIPSEND=<len>` 等 `>` 后写数据，再等 `SEND OK`；最后 `AT+CIPCLOSE`；
+- `len` 是 JSON 的实际字节数（含 `\n`），由 `snprintf` 返回值给出。
+
+## PC 接收端（Windows PowerShell）
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File "\\wsl.localhost\Ubuntu-20.04\home\lilianglong\lubancat-repo\tools\envmon_recv.ps1"
+```
+
+- 监听 `0.0.0.0:8080`，每行加本地时间戳写入 `%USERPROFILE%\envmon-rx.log`，同时打印；
+- 客户端断开后自动回 `AcceptTcpClient()`，等待下一次连接；
+- 需要 Windows 防火墙放行 8080 入站。
+
+## systemd 开机自启
+
+```bash
+sudo cp envmon.service /etc/systemd/system/envmon.service
+sudo cp envmon.modules.conf /etc/modules-load.d/envmon.conf
+sudo systemctl daemon-reload
+sudo systemctl enable envmon.service
+```
+
+`envmon.service` 关键内容：
+
+```ini
+[Unit]
+Description=LubanCat WiFi Environment Monitor
+After=systemd-modules-load.service
+
+[Service]
+Type=simple
+ExecStartPre=/sbin/modprobe labdht11
+ExecStartPre=/sbin/modprobe labssd
+ExecStartPre=/sbin/modprobe labesp
+ExecStartPre=/bin/sh -c '[ -d /sys/bus/i2c/devices/3-003c ] || echo labssd 0x3c > /sys/bus/i2c/devices/i2c-3/new_device'
+ExecStart=/usr/local/bin/envmon --host 192.168.1.10 --port 8080 --interval 5
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+```
+
+重启后验收：
+
+```bash
+uname -r
+lsmod | grep -E 'labdht11|labssd|labesp'
+ls -l /dev/labssd /dev/labesp
+systemctl is-enabled envmon.service
+systemctl is-active envmon.service
+journalctl -u envmon -b --no-pager -n 20
+```
+
+## 故障排查
+
+| 现象 | 原因 / 处理 |
+|---|---|
+| `/tmp/envmon: 1: ... ELF: not found`、乱码 | 把 x86-64 二进制拷到了板子。`file envmon` 看架构；`CC = aarch64-linux-gnu-gcc` 后 `make clean && make` |
+| 第一次 `new_device` 报 `i2c write failed: -6 (want 26)` | `-ENXIO`=无 ACK。`echo 0x3c > .../delete_device`，`i2cdetect -y 3` 看到 `3c` 后再 `new_device`；查供电/SDA SCL |
+| `AT+CIPSEND=...` 回 `link is not valid` | 还没建 TCP：先 `AT+CIPSTATUS`、`AT+CIPMUX=0`、`AT+CIPSTART=...`，等 `CONNECT`/`OK` 再 CIPSEND |
+| `AT+CIPSTART ... failed` | PC 接收端没在监听 / PC IP 变了 / ESP 掉 WiFi；`AT+CIFSR` 查 STAIP |
+| `envmon: no IIO device named lab-dht11` | `labdht11` 没加载或 overlay 没生效；`lsmod`、`ls /sys/bus/iio/devices/*/name` |
+| `envmon: open /dev/labssd` 失败 | `labssd` 没加载或 new_device 没做；`lsmod`、`ls /sys/bus/i2c/devices/3-003c`、`dmesg` |
+| 屏幕黑/花 | 先确认 `/dev/labssd` 在；字形方向错调 `fb_draw_text` 的位映射 |
+| `invalid module format` | `.ko` 还是旧内核 vermagic；`make clean && make` 重编 |
+
+## 实测状态（2026-12-19）
+
+- `--once`：`envmon: T=19.8C H=57.0% seq=1 -> SENT`，退出码 0；PC 收到对应 JSON；OLED 四行显示正常。
+- 循环：`seq` 1→11 全部 `SENT`，PC 收到（`seq` 4–11 的日志片段）。
+- 断线重连：PC 接收端停掉后 `send payload failed` / `AT+CIPSTART ... failed`，程序不退出，`seq` 保持 3；接收端恢复后 `seq=4` 起重试成功，后续连续。
+- 重启自启：`reboot` 后 `uname -r`=`4.19.232-labserdev`，三模块自动加载，`/dev/labssd`、`/dev/labesp` 自动出现，`envmon.service` enabled + active，journal 持续 `SENT`。
+- 24h 烤机：从 2026-12-19 12:36:22 CST 起持有；次日检查连续性与 `NRestarts`。
