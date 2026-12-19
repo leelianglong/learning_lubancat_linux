@@ -5,5 +5,5 @@
 
 ## 入口
 
-- **[docs/chronicle/00-导读.md](docs/chronicle/00-导读.md)**（含分章目录：一 硬件连接与串口调试 … 十八 ESP-01S 从 40pin 的 3.3V 取电，把整个板子拖掉网）
+- **[docs/chronicle/00-导读.md](docs/chronicle/00-导读.md)**（含分章目录：一 硬件连接与串口调试 … 十八 ESP-01S 供电掉网、十九 PC 接收端 ReadLine 卡死）
 - 全部文档导航：**[docs/README.md](docs/README.md)**
