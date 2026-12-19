@@ -42,7 +42,7 @@
 - 三个模块都在 `/lib/modules/4.19.232-labserdev/extra/`：`labdht11.ko`、`labssd.ko`、`labesp.ko`；`depmod -a 4.19.232-labserdev` 后 `modprobe` 能找到。
 - 三个模块必须用当前内核树重编（`make clean && make`），`modinfo *.ko | grep vermagic` 应为 `4.19.232-labserdev ...`。
 - 开机自动加载：`envmon.modules.conf` → `/etc/modules-load.d/envmon.conf`，内容为 `labdht11`、`labssd`、`labesp` 三行。
-- SSD1306 的 i2c client 自 2026-12-19 起由设备树创建：`lab_i2c3.dtbo` 的 `&i2c3` 下有 `ssd1306@3c`（`compatible = "lubancat,labssd"`、`reg = <0x3c>`）。重启后 `labssd` 会自动 probe。已安装的 v1 `1.0.0-1` 的 unit 仍保留运行时 `new_device` 回退，将在 `1.0.0-2` 删除；`labssd.c` 未改。
+- SSD1306 的 i2c client 自 2026-12-19 起由设备树创建：`lab_i2c3.dtbo` 的 `&i2c3` 下有 `ssd1306@3c`（`compatible = "lubancat,labssd"`、`reg = <0x3c>`）。重启后 `labssd` 会自动 probe。`1.0.0-2` 的 unit 已删除运行时 `new_device` 回退；`labssd.c` 未改。
 - DHT11 的 IIO 设备号可能不是 `iio:device1`——程序按 `name == "lab-dht11"` 扫描，不写死编号。
 
 ## 编译
@@ -123,7 +123,6 @@ Type=simple
 ExecStartPre=/sbin/modprobe labdht11
 ExecStartPre=/sbin/modprobe labssd
 ExecStartPre=/sbin/modprobe labesp
-ExecStartPre=/bin/sh -c '[ -d /sys/bus/i2c/devices/3-003c ] || echo labssd 0x3c > /sys/bus/i2c/devices/i2c-3/new_device'
 ExecStart=/usr/local/bin/envmon --host 192.168.1.10 --port 8080 --interval 5
 Restart=always
 RestartSec=3
@@ -145,7 +144,7 @@ journalctl -u envmon -b --no-pager -n 20
 
 ## `.deb` 打包与安装
 
-已构建（2026-12-19）：`build/envmon_1.0.0-1_arm64.deb`，146K，`Package: envmon`、`Version: 1.0.0-1`、`Architecture: arm64`、`Maintainer: lilianglong <lilianglong@nudt.edu.cn>`。**2026-12-19 傍晚起改为先原样安装此 v1 包作基线验收；v1 验收已通过，SSD1306 设备树化也已通过，下一步去掉 `new_device` 并重打 v2**（不再等 24h 烤机）；操作顺序见仓库 `docs/outline/31-阶段5-综合项目.md` 的 5.3。`postinst` 会 `systemctl restart envmon.service`，`seq` 会从 1 重新开始，这是预期。
+最新已构建并安装（2026-12-19）：`build/envmon_1.0.0-2_arm64.deb`，148K，`Version: 1.0.0-2`、`Architecture: arm64`；unit 已去掉 `new_device`。v1 `1.0.0-1` 已作基线验收通过，当前正在做 v2 开机稳定性复验；详见 `docs/outline/31-阶段5-综合项目.md` 的 5.3。`postinst` 会 `systemctl restart envmon.service`，`seq` 会从 1 重新开始，这是预期。
 
 ### 包内文件
 
@@ -251,11 +250,11 @@ journalctl -u envmon -n 10 --no-pager
 | 现象 | 原因 / 处理 |
 |---|---|
 | `/tmp/envmon: 1: ... ELF: not found`、乱码 | 把 x86-64 二进制拷到了板子。`file envmon` 看架构；`CC = aarch64-linux-gnu-gcc` 后 `make clean && make` |
-| 第一次 `new_device` 报 `i2c write failed: -6 (want 26)` | `-ENXIO`=无 ACK。`echo 0x3c > .../delete_device`，`i2cdetect -y 3` 看到 `3c` 后再 `new_device`；查供电/SDA SCL |
+| 旧 v1/手动 `new_device` 首次报 `i2c write failed: -6 (want 26)` | `-ENXIO`=无 ACK。可 `delete_device` 后 `i2cdetect -y 3` 看到 `3c` 再 `new_device`；查供电/SDA SCL。v2 已不使用 `new_device` |
 | `AT+CIPSEND=...` 回 `link is not valid` | 还没建 TCP：先 `AT+CIPSTATUS`、`AT+CIPMUX=0`、`AT+CIPSTART=...`，等 `CONNECT`/`OK` 再 CIPSEND |
 | `AT+CIPSTART ... failed` | PC 接收端没在监听 / PC IP 变了 / ESP 掉 WiFi；`AT+CIFSR` 查 STAIP |
 | `envmon: no IIO device named lab-dht11` | `labdht11` 没加载或 overlay 没生效；`lsmod`、`ls /sys/bus/iio/devices/*/name` |
-| `envmon: open /dev/labssd` 失败 | `labssd` 没加载或 new_device 没做；`lsmod`、`ls /sys/bus/i2c/devices/3-003c`、`dmesg` |
+| `envmon: open /dev/labssd` 失败 | 看 `lsmod | grep labssd`、`ls -l /dev/labssd`、`ls -l /sys/bus/i2c/devices/3-003c/driver`、`dmesg | grep -i labssd`。v2 靠设备树 client 自动 probe；若只在上电启动时偶发 `init sequence failed: -6`（`-ENXIO` 无 ACK），设备节点仍在但 driver 未绑定，可先 `i2cdetect -y 3` 确认 `3c` 应答，再 `echo 3-003c | sudo tee /sys/bus/i2c/drivers/labssd/bind` |
 | 屏幕黑/花 | 先确认 `/dev/labssd` 在；字形方向错调 `fb_draw_text` 的位映射 |
 | `invalid module format` | `.ko` 还是旧内核 vermagic；`make clean && make` 重编 |
 
@@ -266,4 +265,4 @@ journalctl -u envmon -n 10 --no-pager
 - 断线重连：PC 接收端停掉后 `send payload failed` / `AT+CIPSTART ... failed`，程序不退出，`seq` 保持 3；接收端恢复后 `seq=4` 起重试成功，后续连续。
 - 重启自启：`reboot` 后 `uname -r`=`4.19.232-labserdev`，三模块自动加载，`/dev/labssd`、`/dev/labesp` 自动出现，`envmon.service` enabled + active，journal 持续 `SENT`。
 - 24h 烤机：第一次从 2026-12-19 12:36:22 CST 起，约 1.5 小时后在 seq=942 中断；第二次从 14:51:34 起（PID 5530、seq 从 1），journal 显示 PID 5530 最后一次成功为 16:51:11 的 seq=1143，2026-12-19 16:51:17 以 status=15/TERM 退出（用户 17:58 CST 回复已停止）；未满 24h，**两次都不计为通过**。
-- `.deb`：已构建 `build/envmon_1.0.0-1_arm64.deb`（146K，2026-12-19 12:58）；**v1 已于 2026-12-19 18:01 安装，首次启动通过**：`envmon 1.0.0-1 arm64 install ok installed`，enabled+active，MainPID=11512、NRestarts=0，journal 从 seq=1 到 17，PC 日志实查 seq=1–26 连续。`reboot` 后复验通过：18:06:18 active（MainPID=535、NRestarts=0），journal seq=1→7、PC 日志实查 seq=1→17 连续；数据在登录提示前已上报，属正常的 systemd 自启。其后 SSD1306 设备树化通过：service disabled/inactive 下重启，`labssd 3-003c: probe ok`、`/dev/labssd` 与 driver 绑定自动出现，屏幕显示 probe 的黑白测试条纹。下一步去掉 `new_device` 并重打 `1.0.0-2`，步骤见阶段 5 文档 5.3。
+- `.deb`：已构建 `build/envmon_1.0.0-1_arm64.deb`（146K，2026-12-19 12:58）；**v1 已于 2026-12-19 18:01 安装，首次启动通过**：`envmon 1.0.0-1 arm64 install ok installed`，enabled+active，MainPID=11512、NRestarts=0，journal 从 seq=1 到 17，PC 日志实查 seq=1–26 连续。`reboot` 后复验通过：18:06:18 active（MainPID=535、NRestarts=0），journal seq=1→7、PC 日志实查 seq=1→17 连续；数据在登录提示前已上报，属正常的 systemd 自启。其后 SSD1306 设备树化通过：service disabled/inactive 下重启，`labssd 3-003c: probe ok`、`/dev/labssd` 与 driver 绑定自动出现，屏幕显示 probe 的黑白测试条纹。v2 已安装并 active，unit 不再含 `new_device`。19:03 那次开机自动 probe 曾偶发 `-ENXIO`（手动 bind 后恢复），20:07 再重启自动 probe 成功并恢复上报；开机稳定性/重试加固待完成，详见阶段 5 文档 5.3.4。
