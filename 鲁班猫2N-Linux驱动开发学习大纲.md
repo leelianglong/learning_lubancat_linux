@@ -7927,8 +7927,116 @@ PC 接收端在板子重启后自动继续收到 JSON。**Block 4 通过**。
 - [x] Block 3：循环 `seq` 连续；断线重连后不退出、继续
 - [x] Block 4：`reboot` 后 modules-load、`/dev/labssd`、`/dev/labesp`、`envmon.service` enabled + active，PC 持续收到 JSON
 - [x] README + `envmon.service` + `tools/envmon_recv.ps1` 已入库
-- [ ] `.deb` 打包（可选，尚未做）
+- [x] `.deb` 已构建：`build/envmon_1.0.0-1_arm64.deb`（146K，`Package: envmon`、`Version: 1.0.0-1`、`Architecture: arm64`、`Maintainer: lilianglong <lilianglong@nudt.edu.cn>`）；安装待 24h 烤机结束后验证
 - [ ] 24h 烤机验收：从 2026-12-19 12:36:22 CST 起；次日检查 `journalctl`、`seq` 连续性、`NRestarts`
+
+##### 5.1.8 `.deb` 打包与安装（2026-12-19 构建完成，安装待烤机结束）
+
+WSL 里已构建出 `build/envmon_1.0.0-1_arm64.deb`（146K；2026-12-19 12:58 重建）。下面是从 README 同步过来的完整流程：
+
+已构建（2026-12-19）：`build/envmon_1.0.0-1_arm64.deb`，146K，`Package: envmon`、`Version: 1.0.0-1`、`Architecture: arm64`、`Maintainer: lilianglong <lilianglong@nudt.edu.cn>`。**先只构建、不安装**：`postinst` 会 `systemctl restart envmon.service`，`seq` 会从 1 重新开始；要等 24h 烤机结束再 `dpkg -i`。
+
+**包内文件**
+
+| 包内路径 | 说明 |
+|---|---|
+| `/usr/local/bin/envmon` | 主程序（0755，ARM aarch64） |
+| `/etc/systemd/system/envmon.service` | systemd 单元 |
+| `/etc/modules-load.d/envmon.conf` | 开机加载模块名单 |
+| `/lib/modules/4.19.232-labserdev/extra/labssd.ko` | 三个内核模块（绑定 4.19.232-labserdev） |
+| `/lib/modules/4.19.232-labserdev/extra/labdht11.ko` | 同上 |
+| `/lib/modules/4.19.232-labserdev/extra/labesp.ko` | 同上 |
+| `/usr/share/doc/envmon/README.md` | 本文件 |
+
+**在 WSL 里手工构建**
+
+**必须在仓库根目录执行**：
+
+```bash
+cd ~/lubancat-repo
+PKG=$PWD/build/envmon_1.0.0-1_arm64
+rm -rf "$PKG"
+mkdir -p "$PKG/DEBIAN" "$PKG/usr/local/bin" \
+         "$PKG/etc/systemd/system" "$PKG/etc/modules-load.d" \
+         "$PKG/lib/modules/4.19.232-labserdev/extra" "$PKG/usr/share/doc/envmon"
+
+install -m 0755 code/envmon/envmon "$PKG/usr/local/bin/envmon"
+install -m 0644 code/envmon/envmon.service "$PKG/etc/systemd/system/envmon.service"
+install -m 0644 code/envmon/envmon.modules.conf "$PKG/etc/modules-load.d/envmon.conf"
+install -m 0644 code/envmon/README.md "$PKG/usr/share/doc/envmon/README.md"
+install -m 0644 code/my_drivers/09_labssd/labssd.ko "$PKG/lib/modules/4.19.232-labserdev/extra/"
+install -m 0644 code/my_drivers/11_labdht/labdht11.ko "$PKG/lib/modules/4.19.232-labserdev/extra/"
+install -m 0644 code/my_drivers/12_labesp/labesp.ko "$PKG/lib/modules/4.19.232-labserdev/extra/"
+```
+
+`$PKG/DEBIAN/control`：
+
+```text
+Package: envmon
+Version: 1.0.0-1
+Architecture: arm64
+Maintainer: lilianglong <lilianglong@nudt.edu.cn>
+Section: utils
+Priority: optional
+Depends: libc6 (>= 2.17)
+Installed-Size: 1024
+Description: LubanCat-2N WiFi environment monitor
+ Reads DHT11 via IIO, shows values on SSD1306,
+ sends one JSON line per sample to a PC over ESP-01S.
+```
+
+`$PKG/DEBIAN/postinst`（`chmod 0755`）：
+
+```sh
+#!/bin/sh
+set -e
+case "$1" in
+  configure)
+    depmod -a 4.19.232-labserdev >/dev/null 2>&1 || true
+    if [ -d /run/systemd/system ]; then
+      systemctl daemon-reload || true
+      systemctl enable envmon.service >/dev/null 2>&1 || true
+      systemctl restart envmon.service || true
+    fi
+    ;;
+esac
+exit 0
+```
+
+构建并检查：
+
+```bash
+chmod 0755 "$PKG/DEBIAN/postinst"
+dpkg-deb --build --root-owner-group "$PKG" "$PWD/build/envmon_1.0.0-1_arm64.deb"
+dpkg-deb --info "$PWD/build/envmon_1.0.0-1_arm64.deb" | head -30
+dpkg-deb --contents "$PWD/build/envmon_1.0.0-1_arm64.deb" | head -40
+```
+
+**安装（24h 烤机结束后）**
+
+```bash
+scp build/envmon_1.0.0-1_arm64.deb cat@<板子IP>:/tmp/
+sudo dpkg -i /tmp/envmon_1.0.0-1_arm64.deb
+dpkg -l envmon
+dpkg -L envmon
+systemctl is-active envmon.service
+journalctl -u envmon -n 10 --no-pager
+```
+
+`postinst` 会 `depmod` → `daemon-reload` → `enable` → `restart`；所以装完 `seq` 从 1 重新开始是正常的。随后再 `sudo reboot` 确认一次自启。卸载：
+
+```bash
+sudo systemctl disable --now envmon.service
+sudo dpkg -r envmon
+```
+
+**打包坑**
+
+1. `$PWD/build/...` 只有在**仓库根目录**才对。一旦 `cd` 到 `.../DEBIAN`，`$PWD/build` 就成 `DEBIAN/build`，`dpkg-deb` 会报 `unable to create '.../DEBIAN/build/...': No such file or directory`；`dpkg-deb --info build/...` 同样报 `No such file or directory`。用绝对路径最稳：`/home/lilianglong/lubancat-repo/build/envmon_1.0.0-1_arm64.deb`。
+2. 输出 `.deb` 是 `$PKG` 的**同级**（`build/envmon_1.0.0-1_arm64.deb`），不要写进 `$PKG/DEBIAN/` 里面。
+3. `Maintainer` 不要留 `<你的邮箱>` 占位符；改成真实邮箱后再打。`dpkg-deb --info ... | grep Maintainer` 核对。
+4. 打包前确认：`file code/envmon/envmon` 是 `ARM aarch64`；三个 `.ko` 的 `modinfo vermagic` 都是 `4.19.232-labserdev ...`。
+5. 包里的模块路径写死 `4.19.232-labserdev`，换内核要重编模块并重打包。
 
 ---
 
