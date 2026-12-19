@@ -136,7 +136,20 @@ static int labssd_probe(struct i2c_client *client, const struct i2c_device_id *i
 	ssd->client = client;
 	mutex_init(&ssd->lock);
 
-	ret = ssd_cmd(ssd, ssd_init_seq, sizeof(ssd_init_seq));
+	#define SSD_INIT_TRIES  10
+	#define SSD_INIT_DELAY  200
+
+	for (i = 0; i < SSD_INIT_TRIES; i++) {
+		ret = ssd_cmd(ssd, ssd_init_seq, sizeof(ssd_init_seq));
+		if (!ret)
+			break;
+		if (ret != -ENXIO || i == SSD_INIT_TRIES - 1)
+			break;
+		dev_warn(&client->dev,
+				"init NACK, retry %d/%d\n",
+				i + 1, SSD_INIT_TRIES - 1);
+		msleep(SSD_INIT_DELAY);
+	}
 	if (ret) {
 		dev_err(&client->dev, "init sequence failed: %d\n", ret);
 		return ret;
