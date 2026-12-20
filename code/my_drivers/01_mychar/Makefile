@@ -1,5 +1,5 @@
 obj-m := mychar.o
-KERNEL_DIR ?= ../../kernel
+KERNEL_DIR ?= $(HOME)/lubancat/kernel
 ARCH ?= arm64
 CROSS_COMPILE ?= aarch64-linux-gnu-
 

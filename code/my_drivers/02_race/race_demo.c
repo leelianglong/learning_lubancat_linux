@@ -110,7 +110,7 @@ static int __init racedev_init(void)
 	device_create_file(dev, &dev_attr_stats);
 	device_create_file(dev, &dev_attr_reset);
 
-	pr_info("racedev: ready, major=%d\n", MAJOR(devno));
+	pr_info("%s: ready, major=%d\n", DEV_NAME, MAJOR(devno));
 	return 0;
 
 err_dev:
@@ -130,7 +130,7 @@ static void __exit racedev_exit(void)
 	class_destroy(cls);
 	cdev_del(&cdev);
 	unregister_chrdev_region(devno, 1);
-	pr_info("racedev: exit\n");
+	pr_info("%s: exit\n", DEV_NAME);
 }
 
 module_init(racedev_init);

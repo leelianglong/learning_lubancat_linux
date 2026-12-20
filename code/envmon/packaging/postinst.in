@@ -1,0 +1,13 @@
+#!/bin/sh
+set -e
+case "$1" in
+  configure)
+    depmod -a @KERNEL_RELEASE@ >/dev/null 2>&1 || true
+    if [ -d /run/systemd/system ]; then
+      systemctl daemon-reload || true
+      systemctl enable envmon.service >/dev/null 2>&1 || true
+      systemctl restart envmon.service || true
+    fi
+    ;;
+esac
+exit 0

@@ -55,13 +55,13 @@ static int labled_probe(struct platform_device *pdev)
 
     platform_set_drvdata(pdev, labled);
 
-    ret = sysfs_create_group(&dev->kobj, &labled_attr_group);
+    ret = devm_device_add_group(dev, &labled_attr_group);
     if (ret) {
-        dev_err(dev, "Failed to create sysfs group\n"); 
+        dev_err(dev, "Failed to create sysfs group\n");
         return ret;
     }
 
-    dev_info(dev, "probed successfully gpio=%d value=%d\n", desc_to_gpio(labled->led), gpiod_get_value(labled->led));
+    dev_info(dev, "probe ok: gpio%d value=%d\n", desc_to_gpio(labled->led), gpiod_get_value(labled->led));
     return 0;
 }
 

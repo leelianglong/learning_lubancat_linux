@@ -1,6 +1,6 @@
 # 07_labkey — 按键中断驱动
 
-实验编号：**实验 8**（阶段 2.5 中断）→ **实验 9**（阶段 2.6 poll / 异步通知）
+实验编号：**实验 8**（阶段 2.5 中断）→ **实验 9**（阶段 2.6 poll / 异步通知）。2026-12-20 同步：当前代码含 `/dev/labkey`、等待队列和 fasync。阶段 3.1 的真实按键 input 改造尚未在 HEAD 实现，不要在本文档期待 inputN。
 
 ## 硬件
 
@@ -17,7 +17,7 @@
 
 | 依赖 | 说明 |
 |---|---|
-| 内核树 | `~/lubancat/kernel`（4.19.232），`Makefile` 里 `KDIR ?= $(HOME)/lubancat/kernel` |
+| 内核树 | `~/lubancat/kernel`（当前 `4.19.232-labserdev`），`Makefile` 里 `KDIR ?= $(HOME)/lubancat/kernel` |
 | 交叉编译器 | `aarch64-linux-gnu-` |
 | 设备树 overlay | `code/dts/lab_key.dts`，节点名 `lab-key`，`compatible = "lubancat,lab-key"` |
 | 板上运行环境 | `gcc`（板端原生，用于编测试程序） |
@@ -26,7 +26,9 @@
 
 | 文件 | 作用 |
 |---|---|
-| `labkey.c` | 驱动本体：platform device + GPIO 中断 + 消抖 + `press_count` |
+| `labkey.c` | 驱动本体：platform device + GPIO 中断 + 消抖 + `press_count` + `/dev/labkey` poll/fasync |
+| `test_poll.c` / `test_sigio.c` | 板上用原生 gcc 编的 poll/SIGIO 测试程序 |
+| `test_input.c` | 读 `/dev/input/eventN` 的通用测试程序（供 08_inkey 虚拟 input 使用；不表示 labkey 已接 input） |
 | `Makefile` | 外部模块编译入口 |
 | `README.md` | 本文件 |
 
@@ -35,10 +37,10 @@
 ```bash
 # WSL 里编译
 make
-modinfo labkey.ko | grep vermagic        # 必须是 4.19.232 SMP mod_unload aarch64
+modinfo labkey.ko | grep vermagic        # 必须与板上 uname -r 相同（当前为 4.19.232-labserdev SMP mod_unload aarch64）
 
 # 传到板上（/tmp 是 tmpfs，不要放那）
-scp labkey.ko cat@192.168.1.8:/home/cat/lab/
+scp labkey.ko cat@<板IP>:/home/cat/lab/
 
 # 板上
 sudo rmmod labkey 2>/dev/null
@@ -52,6 +54,7 @@ dmesg | tail -2                          # labkey lab-key: probe ok: gpio40 irq=
 | 接口 | 说明 |
 |---|---|
 | `/sys/devices/platform/lab-key/press_count` | 消抖后的按键次数（只读） |
+| `/dev/labkey` | misc 字符设备（0666）：阻塞 read、poll、O_NONBLOCK→EAGAIN、SIGIO |
 | `/proc/interrupts` 里的 `lab-key` 行 | 原始硬件中断次数（会比 `press_count` 大） |
 | `/proc/device-tree/lab-key/` | 设备树节点（节点名是连字符，label 才是 `lab_key`） |
 
@@ -69,8 +72,8 @@ dmesg | tail -2                          # labkey lab-key: probe ok: gpio40 irq=
 
 | 主题 | 大纲章节 | 纪实文档 |
 |---|---|---|
-| 中断、dts、消抖、`press_count` | **2.5**（实验 8，2.5.1–2.5.10） | 待补 |
-| poll / 阻塞读 / `fasync` | **2.6**（实验 9，2.6.1–2.6.10） | 待补 |
+| 中断、dts、消抖、`press_count` | **2.5**（实验 8，2.5.1–2.5.10） | 大纲 2.5.9 有实测 |
+| poll / 阻塞读 / `fasync` | **2.6**（实验 9，2.6.1–2.6.10） | 大纲 2.6.9 有实测 |
 | overlay 上板流程 | 2.2.9「标准上板动作」 | 第十六章 |
 
 ## 修改时注意

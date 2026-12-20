@@ -1,6 +1,6 @@
 # envmon — LubanCat-2N WiFi 环境监测终端（阶段 5）
 
-> 2026-12-19 在 LubanCat-2N V3 上实测通过：DHT11 采集 → SSD1306 显示 → ESP-01S 经 TCP 向 PC 发送一行 JSON；systemd 已 enable，重启后可自动恢复。
+> 2026-12-19 在 LubanCat-2N V3：DHT11 采集 → SSD1306 显示 → ESP-01S 经 TCP 向 PC 发送一行 JSON；短时功能、systemd 自启和最终 v3 连续 5 次重启通过。**24h 烤机两次均中止，未通过**，不要把 MVP 说成 24h 验收。当前内核前提是 `4.19.232-labserdev`；可复现总入口在仓库 `docs/实验复现总入口.md`。
 
 ## 文件
 
@@ -144,7 +144,14 @@ journalctl -u envmon -b --no-pager -n 20
 
 ## `.deb` 打包与安装
 
-最终已构建并安装（2026-12-19）：`build/envmon_1.0.0-3_arm64.deb`，148K，`Version: 1.0.0-3`、`Architecture: arm64`；unit 不含 `new_device`，`labssd.ko` 含 probe 的 `-ENXIO` 有限重试。安装后连续重启 5 次屏幕均正常；当前最终打包流程见仓库 `docs/outline/31-阶段5-综合项目.md` 的 5.3.5。`postinst` 会 `systemctl restart envmon.service`，`seq` 会从 1 重新开始，这是预期。
+最终版 `1.0.0-3` 在 2026-12-19 安装并连续重启 5 次通过：unit 不含 `new_device`，`labssd.ko` 含 probe `-ENXIO` 有限重试。**从当前仓库干净复现最终包，一条命令：**
+
+```bash
+cd ~/lubancat-repo
+bash code/envmon/packaging/build-deb.sh                    # 重编模块/envmon 并写 build/envmon_1.0.0-3_arm64.deb
+```
+
+它使用受控的 `code/envmon/packaging/control.in`、`postinst.in`，不依赖历史 `build/` 暂存或旧 `.ko`。包校验、安装、重启和卸载见仓库 `docs/outline/31-阶段5-综合项目.md` 的 5.3.5。`postinst` 会重启服务，`seq` 从 1 重新开始；其中 systemctl 失败用 `|| true`，安装成功不代表服务正常，要查 `systemctl is-active` 和 journal。
 
 ### 包内文件
 

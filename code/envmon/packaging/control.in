@@ -1,0 +1,11 @@
+Package: envmon
+Version: @VERSION@
+Architecture: arm64
+Maintainer: lilianglong <lilianglong@nudt.edu.cn>
+Section: utils
+Priority: optional
+Depends: libc6 (>= 2.17)
+Installed-Size: 1024
+Description: LubanCat-2N WiFi environment monitor
+ Reads DHT11 via IIO, shows values on SSD1306,
+ sends one JSON line per sample to a PC over ESP-01S.
