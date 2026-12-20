@@ -51,3 +51,6 @@ acl-reports/
 
 # ── 本地打包暂存/产物 ──
 build/
+
+# ── 用户态实验构建产物 ──
+code/watchdog/watchdog_lab
