@@ -53,4 +53,4 @@ acl-reports/
 build/
 
 # ── 用户态实验构建产物 ──
-code/watchdog/watchdog_lab
+code/watchdog/watchdog_wait
