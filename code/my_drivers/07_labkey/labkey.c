@@ -13,6 +13,7 @@
 #include <linux/poll.h>
 #include <linux/signal.h>
 #include <linux/input.h>
+#include <linux/debugfs.h>
 
 
 #define LABKEY_DEBOUNCE_MS 20
@@ -24,7 +25,7 @@ struct labkey {
     struct gpio_desc* key;
     int irq;
     atomic_t press_count;
-    unsigned long last_press;      /* jiffies，新增 */
+    unsigned long last_event;      /* jiffies，新增 */
 
 	/* 2.6 新增：字符设备与事件通知 */
 	struct miscdevice mdev;
@@ -37,6 +38,10 @@ struct labkey {
 	struct input_dev *input;
 	unsigned int keycode;
 	bool key_down;              /* 当前已上报的稳定状态 */
+
+	/* DebugFS 调试题 */
+	struct dentry *debug_dir;
+	atomic_t irq_count;       /* 进入 labkey_thread 的次数 */
 };
 
 /* ---------- sysfs：press_count ---------- */
@@ -151,21 +156,23 @@ static irqreturn_t labkey_thread(int irq, void *data)
 	struct labkey *k = data;
 	bool pressed;
 
+	atomic_inc(&k->irq_count);
+
 	/* 等抖动结束再采样；线程上下文可睡眠 */
 	msleep(LABKEY_DEBOUNCE_MS);
 
 	pressed = gpiod_get_value(k->key);
 	if (pressed == k->key_down)
-		return IRQ_HANDLED;     /* 抖动造成同状态边沿，忽略 */
+		return IRQ_HANDLED;     /* 同状态边沿，忽略 */
+
+	/* 任意一次被接受的按下/松开后，短时间内忽略新的边沿 */
+	if (time_before(jiffies, k->last_event +
+				msecs_to_jiffies(LABKEY_LOCKOUT_MS)))
+		return IRQ_HANDLED;
+	k->last_event = jiffies;
+	k->key_down = pressed;
 
 	if (pressed) {
-		/* 新的一次按下：锁定期只抑制重复的按下事件 */
-		if (time_before(jiffies, k->last_press +
-					msecs_to_jiffies(LABKEY_LOCKOUT_MS)))
-			return IRQ_HANDLED;
-		k->last_press = jiffies;
-		k->key_down = true;
-
 		atomic_inc(&k->press_count);
 		dev_info(k->dev, "key pressed, count=%d\n",
 			 atomic_read(&k->press_count));
@@ -178,8 +185,6 @@ static irqreturn_t labkey_thread(int irq, void *data)
 		wake_up_interruptible(&k->wq);
 		kill_fasync(&k->fasync, SIGIO, POLL_IN);
 	} else {
-		/* 从按下变为稳定松开：不论按了多久，都上报 0 */
-		k->key_down = false;
 		input_report_key(k->input, k->keycode, 0);
 		input_sync(k->input);
 		dev_info(k->dev, "key released\n");
@@ -202,6 +207,7 @@ static int labkey_probe(struct platform_device *pdev)
 	atomic_set(&k->press_count, 0);
 	atomic_set(&k->event_seq, 0);
 	atomic_set(&k->read_seq, 0);
+	atomic_set(&k->irq_count, 0);
 	init_waitqueue_head(&k->wq);
 
 	k->key = devm_gpiod_get(dev, "key", GPIOD_IN);
@@ -268,6 +274,17 @@ static int labkey_probe(struct platform_device *pdev)
 		return ret;
 	}
 
+	k->debug_dir = debugfs_create_dir("labkey", NULL);
+	if (IS_ERR_OR_NULL(k->debug_dir)) {
+		dev_warn(dev, "debugfs directory unavailable; continuing without it\n");
+		k->debug_dir = NULL;
+	} else {
+		debugfs_create_atomic_t("irq_count", 0444, k->debug_dir, &k->irq_count);
+		debugfs_create_atomic_t("press_count", 0444, k->debug_dir, &k->press_count);
+		debugfs_create_u32("keycode", 0444, k->debug_dir, &k->keycode);
+		debugfs_create_bool("key_down", 0444, k->debug_dir, &k->key_down);
+	}
+
 	dev_info(dev, "probe ok: gpio%d irq=%d dev=/dev/%s\n",
 		 desc_to_gpio(k->key), k->irq, k->mdev.name);
 	return 0;
@@ -276,6 +293,9 @@ static int labkey_probe(struct platform_device *pdev)
 static int labkey_remove(struct platform_device *pdev)
 {
 	struct labkey *k = platform_get_drvdata(pdev);
+
+	if (k->debug_dir)
+		debugfs_remove_recursive(k->debug_dir);
 	misc_deregister(&k->mdev);
 	dev_info(&pdev->dev, "removed, total=%d\n",
 		 atomic_read(&k->press_count));
