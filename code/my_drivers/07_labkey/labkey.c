@@ -12,6 +12,7 @@
 #include <linux/wait.h>
 #include <linux/poll.h>
 #include <linux/signal.h>
+#include <linux/input.h>
 
 
 #define LABKEY_DEBOUNCE_MS 20
@@ -31,6 +32,11 @@ struct labkey {
 	atomic_t event_seq;            /* 每按一次 +1 */
 	atomic_t read_seq;             /* 用户已读到的序号 */
 	struct fasync_struct *fasync;
+
+	/* input 子系统注册 */
+	struct input_dev *input;
+	unsigned int keycode;
+	bool key_down;              /* 当前已上报的稳定状态 */
 };
 
 /* ---------- sysfs：press_count ---------- */
@@ -143,39 +149,40 @@ static const struct file_operations labkey_fops = {
 static irqreturn_t labkey_thread(int irq, void *data)
 {
 	struct labkey *k = data;
-	int i, stable_release = 0;
+	bool pressed;
 
-	/* ① 先等抖动过去 */
+	/* 等抖动结束再采样；线程上下文可睡眠 */
 	msleep(LABKEY_DEBOUNCE_MS);
 
-	/* ② 逻辑值 0 = 松开，说明刚才只是抖动；1 = 按下才继续 */
-	if (!gpiod_get_value(k->key))
-		return IRQ_HANDLED;
+	pressed = gpiod_get_value(k->key);
+	if (pressed == k->key_down)
+		return IRQ_HANDLED;     /* 抖动造成同状态边沿，忽略 */
 
-	/* ③ 锁定期 */
-	if (time_before(jiffies, k->last_press + msecs_to_jiffies(LABKEY_LOCKOUT_MS)))
-		return IRQ_HANDLED;
-	k->last_press = jiffies;
+	if (pressed) {
+		/* 新的一次按下：锁定期只抑制重复的按下事件 */
+		if (time_before(jiffies, k->last_press +
+					msecs_to_jiffies(LABKEY_LOCKOUT_MS)))
+			return IRQ_HANDLED;
+		k->last_press = jiffies;
+		k->key_down = true;
 
-	atomic_inc(&k->press_count);
-	dev_info(k->dev, "key pressed, count=%d\n",
-		 atomic_read(&k->press_count));
+		atomic_inc(&k->press_count);
+		dev_info(k->dev, "key pressed, count=%d\n",
+			 atomic_read(&k->press_count));
 
-    /* ⑤ 通知 */
-	atomic_inc(&k->event_seq);
-	wake_up_interruptible(&k->wq);
-	kill_fasync(&k->fasync, SIGIO, POLL_IN);
+		input_report_key(k->input, k->keycode, 1);
+		input_sync(k->input);
 
-	/* ④ 等"稳定松开"：连续 5 次采样都是逻辑 0 才算一次按键结束 */
-	for (i = 0; i < 400; i++) {
-		if (!gpiod_get_value(k->key))
-			stable_release++;
-		else
-			stable_release = 0;     /* 又按下去了，重新计时 */
-
-		if (stable_release * 10 >= LABKEY_RELEASE_MS)
-			break;
-		msleep(10);
+		/* 旧的字符设备通知，保留作回归对照 */
+		atomic_inc(&k->event_seq);
+		wake_up_interruptible(&k->wq);
+		kill_fasync(&k->fasync, SIGIO, POLL_IN);
+	} else {
+		/* 从按下变为稳定松开：不论按了多久，都上报 0 */
+		k->key_down = false;
+		input_report_key(k->input, k->keycode, 0);
+		input_sync(k->input);
+		dev_info(k->dev, "key released\n");
 	}
 
 	return IRQ_HANDLED;
@@ -210,12 +217,33 @@ static int labkey_probe(struct platform_device *pdev)
 		return k->irq;
 	}
 
+	k->keycode = KEY_ENTER;
+	ret = of_property_read_u32(dev->of_node, "linux,code", &k->keycode);
+	if (ret)
+		dev_warn(dev, "linux,code missing: %d; use KEY_ENTER\n", ret);
+
+	k->input = devm_input_allocate_device(dev);
+	if (!k->input) {
+		dev_err(dev, "input_allocate_device failed\n");
+		return -ENOMEM;
+	}
+	k->input->name = "lubancat-labkey";
+	k->input->phys = "labkey/input0";
+	k->input->id.bustype = BUS_HOST;
+	input_set_capability(k->input, EV_KEY, k->keycode);
+
+	ret = input_register_device(k->input);
+	if (ret) {
+		dev_err(dev, "input_register_device failed: %d\n", ret);
+		return ret;
+	}
+
 	platform_set_drvdata(pdev, k);
 
 	/* 上半部传 NULL，处理全部放线程；ONESHOT 防止线程执行期间重入 */
 	ret = devm_request_threaded_irq(dev, k->irq, NULL, labkey_thread,
-					IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
-					"lab-key", k);
+						IRQF_TRIGGER_FALLING | IRQF_TRIGGER_RISING |
+						IRQF_ONESHOT, "lab-key", k);
 	if (ret) {
 		dev_err(dev, "request_threaded_irq failed: %d\n", ret);
 		return ret;
@@ -248,7 +276,7 @@ static int labkey_probe(struct platform_device *pdev)
 static int labkey_remove(struct platform_device *pdev)
 {
 	struct labkey *k = platform_get_drvdata(pdev);
-    misc_deregister(&k->mdev);
+	misc_deregister(&k->mdev);
 	dev_info(&pdev->dev, "removed, total=%d\n",
 		 atomic_read(&k->press_count));
 	return 0;
