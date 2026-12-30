@@ -30,7 +30,7 @@ Linux 驱动不能像“文件只有几种”那样列出一个封闭总数。�
 | SPI client 驱动 | 新写 `struct spi_driver` | 设备树匹配、`spi_setup`、`spi_write_then_read`/`spi_sync`、模式/字长/速率、错误路径 | 过去只做 `spidev` 用户态回环；内核 SPI client 是当前空缺 |
 | IIO 子系统 | `11_labdht` 升级为带触发/缓冲的 IIO 驱动 | `iio_dev`、通道、`read_raw`、trigger、buffer、时间戳、用户态连续读取 | 已有 DHT11 基本读数；buffer 尚未做，当前驱动未开启 `CONFIG_IIO_TRIGGERED_BUFFER` |
 | 块设备驱动 | `13_labram` B2 | blk-mq、`request_queue`、`gendisk`、bio/bvec、请求完成、flush、并发与错误路径 | 已有 B1/B2 代码和 ftrace 记录；可作为阶段4精学对象 |
-| 网络设备驱动 | 新写最小软件 `net_device`，再对照板载以太网驱动 | `alloc_netdev`、`register_netdevice`、`ndo_*`、skb、NAPI、ethtool | 尚未做；板上有多个以太网口，无需新硬件 |
+| 网络设备驱动 | 新写最小软件 `net_device`，再对照板载以太网驱动 | `alloc_netdev`、`register_netdevice`、`ndo_*`、skb、NAPI、ethtool | 2026-12-30 已亲手完成最小软件`labnet`：TX回送RX、ARP/ICMP模拟、ping三发三收、卸载清理；NAPI/硬件NIC/ethtool/性能未做 |
 | USB gadget / 复合设备 | Type-C OTG 接现有 PC：ACM、RNDIS、文件型 Mass Storage | UDC、configfs、端点、composite、断开重连 | 2026-12-30 已亲手完成现有`rockchip` gadget + CDC ACM 配置、重新绑定及 COM8↔`/dev/ttyGS0`双向收发；数据面等其他功能未验 |
 | DRM/KMS 或 V4L2 | DRM/KMS 小实验或 V4L2 驱动 | DRM dumb buffer/atomic、framebuffer、DMA-buf；或 V4L2 视频节点 | 内核有 DRM/GPU；V4L2 需要摄像头模块，无新硬件时先选 DRM/无头渲染 |
 
@@ -85,6 +85,7 @@ Linux 驱动不能像“文件只有几种”那样列出一个封闭总数。�
 - DebugFS 调试题已于 2026-12-28 在 `labkey` 上亲手完成并记录在 `outline/23` 3.6.1；其间还发现并修复了松手回跳锁定期缺陷。它不是总线类型，而是贯穿子系统的调试技能，已作为热身完成。
 - RTC 因未看到备用纽扣电池，完整掉电保持验收暂缓。
 - USB gadget 的 CDC ACM 最小实验已于 2026-12-30 亲手完成并记录在 `outline/32` 4.11；它复用了唯一的厂商 `rockchip` gadget，RNDIS数据面、其它gadget功能尚未验收；重启后已确认恢复原厂RNDIS-only默认（清理通过）。
+- 阶段 4 最小软件网络设备 `labnet` 已于 2026-12-30 亲手完成并记录在 `outline/33` 4.12；它是IPv4 ARP/未分片ICMP的软件模拟，NAPI/硬件NIC/ethtool/吞吐等尚未做。
 - 下一项尚未选定。SPI 内核 client 驱动仍是候选，前提是现有 SPI3 MOSI↔MISO 回环线仍在；如果回环线不在可做 `labdht11` 的 IIO buffer。
 
 不要为一次实验同时加入多种新机制。每项都按“先确认当前基线 → 一次只改一个变量 → 看结果 → 再决定下一步”的节奏推进。

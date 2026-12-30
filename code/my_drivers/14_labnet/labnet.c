@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-// labnet: software net_device with a minimal simulated ARP peer.
+// labnet: software net_device with a minimal simulated ARP/ICMP peer.
 
 #include <linux/module.h>
 #include <linux/netdevice.h>
@@ -7,6 +7,11 @@
 #include <linux/skbuff.h>
 #include <linux/if_arp.h>
 #include <linux/if_ether.h>
+#include <linux/ip.h>
+#include <linux/icmp.h>
+#include <linux/in.h>
+#include <net/ip.h>
+#include <net/checksum.h>
 
 static struct net_device *labnet_dev;
 
@@ -40,10 +45,6 @@ static int labnet_stop(struct net_device *dev)
 	return 0;
 }
 
-/*
- * If skb is an ARP request for IPv4 over Ethernet, rewrite it as an ARP
- * reply from labnet_peer_mac. Return true when rewritten.
- */
 static bool labnet_make_arp_reply(struct sk_buff *skb)
 {
 	struct ethhdr *eth;
@@ -71,16 +72,82 @@ static bool labnet_make_arp_reply(struct sk_buff *skb)
 	sender_ip = arp->sip;
 	target_ip = arp->tip;
 
-	/* Ethernet reply: peer -> original sender. */
 	ether_addr_copy(eth->h_source, labnet_peer_mac);
 	ether_addr_copy(eth->h_dest, sender_mac);
 
-	/* ARP reply: sender/target fields swap and opcode becomes REPLY. */
 	arp->hdr.ar_op = htons(ARPOP_REPLY);
 	ether_addr_copy(arp->sha, labnet_peer_mac);
 	arp->sip = target_ip;
 	ether_addr_copy(arp->tha, sender_mac);
 	arp->tip = sender_ip;
+
+	return true;
+}
+
+static bool labnet_make_icmp_reply(struct sk_buff *skb)
+{
+	struct ethhdr *eth;
+	struct iphdr *iph;
+	struct icmphdr *icmp;
+	unsigned int ihl_bytes;
+	unsigned int total_len;
+	unsigned int icmp_len;
+	__be32 old_saddr;
+	__be32 old_daddr;
+	u8 old_source[ETH_ALEN];
+
+	if (skb->len < sizeof(*eth) + sizeof(*iph))
+		return false;
+
+	eth = (struct ethhdr *)skb->data;
+	if (eth->h_proto != htons(ETH_P_IP))
+		return false;
+
+	iph = (struct iphdr *)(eth + 1);
+	if (iph->version != 4 || iph->ihl < 5)
+		return false;
+	if (iph->protocol != IPPROTO_ICMP)
+		return false;
+
+	ihl_bytes = iph->ihl * 4;
+	total_len = ntohs(iph->tot_len);
+	if (total_len < ihl_bytes + sizeof(*icmp))
+		return false;
+	if (skb->len < ETH_HLEN + total_len)
+		return false;
+
+	/* Keep this milestone to simple unfragmented ICMP packets. */
+	if (ntohs(iph->frag_off) & (IP_MF | IP_OFFSET))
+		return false;
+
+	icmp = (struct icmphdr *)((u8 *)iph + ihl_bytes);
+	if (icmp->type != ICMP_ECHO || icmp->code != 0)
+		return false;
+
+	/* Swap addresses: this turns the sender into the simulated peer. */
+	old_saddr = iph->saddr;
+	old_daddr = iph->daddr;
+	ether_addr_copy(old_source, eth->h_source);
+
+	ether_addr_copy(eth->h_source, labnet_peer_mac);
+	ether_addr_copy(eth->h_dest, old_source);
+
+	iph->saddr = old_daddr;
+	iph->daddr = old_saddr;
+
+	/* Addresses changed, so rebuild the IPv4 header checksum. */
+	iph->check = 0;
+	iph->check = ip_fast_csum((const void *)iph, iph->ihl);
+
+	/* Rebuild ICMP checksum after changing Echo Request to Echo Reply. */
+	icmp_len = total_len - ihl_bytes;
+	icmp->type = ICMP_ECHOREPLY;
+	icmp->code = 0;
+	icmp->checksum = 0;
+	icmp->checksum = csum_fold(csum_partial(icmp, icmp_len, 0));
+
+	skb->ip_summed = CHECKSUM_NONE;
+	skb->csum = 0;
 
 	return true;
 }
@@ -101,10 +168,16 @@ static netdev_tx_t labnet_start_xmit(struct sk_buff *skb,
 	dev->stats.tx_packets++;
 	dev->stats.tx_bytes += len;
 
-	/* Turn an outgoing ARP request into the reply we would receive. */
-	labnet_make_arp_reply(skb);
+	/*
+	 * Emulate a very small remote peer:
+	 *   ARP request -> ARP reply
+	 *   ICMP Echo Request -> ICMP Echo Reply
+	 * Other packets are looped back unchanged.
+	 */
+	if (!labnet_make_arp_reply(skb))
+		labnet_make_icmp_reply(skb);
 
-	/* Deliver to the local RX stack. Ownership moves to netif_rx(). */
+	/* Deliver to local RX stack; ownership moves to netif_rx(). */
 	skb->dev = dev;
 	skb->protocol = eth_type_trans(skb, dev);
 
@@ -163,4 +236,4 @@ module_exit(labnet_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("LubanCat-2N learner");
-MODULE_DESCRIPTION("Software net_device with simulated ARP peer");
+MODULE_DESCRIPTION("Software net_device with simulated ARP/ICMP peer");
