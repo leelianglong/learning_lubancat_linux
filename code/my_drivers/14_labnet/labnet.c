@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0
-// labnet: minimal software net_device for Linux network-driver basics.
+// labnet: software net_device that loops transmitted skbs back to RX.
 
 #include <linux/module.h>
 #include <linux/netdevice.h>
 #include <linux/etherdevice.h>
+#include <linux/skbuff.h>
 
 static struct net_device *labnet_dev;
 
@@ -26,12 +27,30 @@ static int labnet_stop(struct net_device *dev)
 static netdev_tx_t labnet_start_xmit(struct sk_buff *skb,
 				     struct net_device *dev)
 {
-	/*
-	 * Milestone 1: there is no backend or receive path yet.
-	 * Consume the skb and account for it as dropped.
-	 */
-	dev->stats.tx_dropped++;
-	dev_kfree_skb(skb);
+	unsigned int len = skb->len;
+
+	/* Loopback is software-only: finish partial checksums in software. */
+	if (skb->ip_summed == CHECKSUM_PARTIAL &&
+	    skb_checksum_help(skb)) {
+		dev->stats.tx_dropped++;
+		dev_kfree_skb(skb);
+		return NETDEV_TX_OK;
+	}
+
+	dev->stats.tx_packets++;
+	dev->stats.tx_bytes += len;
+
+	/* Deliver the same frame to the local RX path. */
+	skb->dev = dev;
+	skb->protocol = eth_type_trans(skb, dev);
+
+	if (netif_rx(skb) == NET_RX_DROP) {
+		dev->stats.rx_dropped++;
+	} else {
+		dev->stats.rx_packets++;
+		dev->stats.rx_bytes += len;
+	}
+
 	return NETDEV_TX_OK;
 }
 
@@ -80,4 +99,4 @@ module_exit(labnet_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("LubanCat-2N learner");
-MODULE_DESCRIPTION("Minimal software net_device for network driver study");
+MODULE_DESCRIPTION("Software net_device loopback for network driver study");
