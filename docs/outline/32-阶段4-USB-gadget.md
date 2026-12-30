@@ -172,6 +172,6 @@ sudo stty -F /dev/ttyGS0 raw -echo 115200
 - [x] 记录并解释“USB虚拟串口为什么还填115200”；
 - [ ] 没有编写/加载新的USB gadget内核驱动，也没有创建`lab_acm`；本次完成的是现有厂商gadget的configfs配置与实测；
 - [ ] 未做RNDIS数据面、Mass Storage、UVC、UAC、不同USB速度/主机、长时间压测、吞吐或拔插稳定性；
-- [ ] 记录结束时只是“实验功能通过”，尚未记录把`acm.gs6`链接移除并恢复原始rockchip状态的操作结果。configfs配置在内存中，重启通常让开机脚本恢复默认；**要另行验证重启后确实只剩RNDIS链接**，不能把计划当作已实测清理。
+- [x] **清理恢复已实测**（2026-12-30 21:02，重启后）：`ls /sys/kernel/config/usb_gadget` 只有`rockchip`；`sudo ls -l .../rockchip/configs/b.1`只剩原`f1 -> ../../../../usb_gadget/rockchip/functions/rndis.gs0`，本次添加的`acm.gs6`链接不存在；`rockchip/UDC=fcc00000.dwc3`、`state=configured`。说明本次ACM改动只在运行时configfs中，重启已恢复厂商默认RNDIS gadget；不需要手动删链接。
 
-**下一步收尾建议**：结束USB实验前应只移除本次新增的`configs/b.1/acm.gs6`链接（或重启后确认恢复），再运行只读脚本验证`configs/b.1`只剩原`f1 -> rndis.gs0`、没有新增持久配置。回滚和重启恢复的结果补齐后，才把USB清理项也勾上。
+**收尾结论**：运行时的`acm.gs6`链接不持久；重启恢复原RNDIS-only状态。Windows上实验用的COM8在恢复后不再应视为存在（本记录没有再次查询PC）。RNDIS数据和其它gadget功能仍未验收。
